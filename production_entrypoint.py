@@ -93,6 +93,7 @@ def coordinator_command(environment):
     environment.setdefault("LAB_VIEWER_TOKEN", values["viewer"])
     environment.setdefault("LAB_WORKER_TOKENS", "{}")
     environment.setdefault("LAB_KINESCOPE_TOKEN_FILE", str(data / "kinescope.token"))
+    environment.setdefault("LAB_KINESCOPE_ONLY", "1")
     cert, key = tls_files(environment, data)
     command = [
         sys.executable, "-u", str(PROJECT / "coordinator.py"),

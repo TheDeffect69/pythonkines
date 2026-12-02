@@ -1,7 +1,7 @@
 "use strict";
 
 const el = id => document.getElementById(id);
-const state = {token:"", role:"", tab:"jobs", jobs:[], workers:[], job:null, worker:null,
+const state = {token:"", role:"", kinescopeOnly:false, tab:"jobs", jobs:[], workers:[], job:null, worker:null,
   items:[], events:[], audit:[], offset:0, generation:0, busy:false, again:false};
 const limit = 50;
 const monitor = new LabMonitor();
@@ -590,7 +590,7 @@ function logout() {
   if (el("video-dialog").open) el("video-dialog").close();
   newServers.clear();serverSubmission=null;
   serviceInfo.clear();
-  Object.assign(state,{token:"",role:"",jobs:[],workers:[],items:[],events:[],audit:[],job:null,worker:null,offset:0});
+  Object.assign(state,{token:"",role:"",kinescopeOnly:false,jobs:[],workers:[],items:[],events:[],audit:[],job:null,worker:null,offset:0});
   el("connection").textContent="Гостевой режим";el("connection").dataset.state="guest";el("session-button").textContent="Войти";
   el("updated").textContent="Данные координатора";
   el("auth-form").reset();el("job-form").reset();el("filter-id").value="";el("filter-status").value="";
@@ -654,7 +654,8 @@ function confirmAction(title, text, fn) {
 formAction("auth-form",async form=>{
   const token=form.get("token").trim();
   const me=await request("/me","GET",undefined,token);
-  state.generation++;state.token=token;state.role=me.role;
+  state.generation++;state.token=token;state.role=me.role;state.kinescopeOnly=me.kinescope_only===true;
+  applySourceCapabilities();
   if (state.tab==="gallery") loadGallery();
   el("auth-form").reset();el("session-button").textContent="Выйти";
 });
@@ -680,6 +681,14 @@ formAction("job-form",async form=>{
 el("session-button").onclick=()=>state.token?logout():openDialog("auth-dialog");
 el("connect-panel").onclick=()=>openDialog("auth-dialog");
 el("all-workers").onclick=()=>selectTab("workers");
+function applySourceCapabilities() {
+  const select=el("job-form").elements.source_mode;
+  const fixture=select.querySelector('option[value="range"]');
+  fixture.hidden=state.kinescopeOnly;
+  fixture.disabled=state.kinescopeOnly;
+  if (state.kinescopeOnly && select.value==="range") select.value="kinescope_project";
+  updateSourceForm();
+}
 function updateSourceForm() {
   const fields=el("job-form").elements, mode=fields.source_mode.value;
   el("project-field").hidden=mode==="range";
@@ -722,7 +731,7 @@ el("new-job").onclick=()=>{
   el("project-message").textContent="";
   const select=el("job-form").elements.worker_ids;
   select.replaceChildren(...state.workers.map(w=>new Option(w.name||w.id,w.id)));
-  updateSourceForm();
+  applySourceCapabilities();
   openDialog("job-dialog");
 };
 for (const b of document.querySelectorAll("[data-close]")) b.onclick=()=>b.closest("dialog").close();

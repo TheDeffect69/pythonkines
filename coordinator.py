@@ -258,6 +258,7 @@ class Coordinator:
     def __init__(self, path, lease_seconds=30, heartbeat_seconds=10):
         self.path = path
         self.provider_file = provider_settings.token_file(Path(path).resolve().parent)
+        self.kinescope_only = os.getenv("LAB_KINESCOPE_ONLY") == "1"
         self.lease_seconds = lease_seconds
         self.heartbeat_seconds = heartbeat_seconds
         self.writer_queue = WriterQueue()
@@ -334,6 +335,8 @@ class Coordinator:
         project = data.get("project_id")
         if mode not in ("range", "kinescope_range", "kinescope_project"):
             raise Problem(400, "Неизвестный режим источника")
+        if self.kinescope_only and mode == "range":
+            raise Problem(400, "Production-режим работает только с проектами Kinescope")
         if mode != "range":
             if not isinstance(project, str) or not re.fullmatch(r"[a-zA-Z0-9-]{1,80}", project):
                 raise Problem(400, "Укажите ID проекта Kinescope")
@@ -1239,7 +1242,7 @@ class Handler(BaseHTTPRequestHandler):
         if method=="GET":
             require("viewer")
             if p==["me"]:
-                return {"role":role}
+                return {"role":role, "kinescope_only":svc.kinescope_only}
             if p == ["gallery"]:
                 term = q.get("q", [""])[0]
                 if len(term) > 256:

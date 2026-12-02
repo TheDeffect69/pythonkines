@@ -10,6 +10,7 @@ services:
       LAB_DATA_DIR: "/data"
       LAB_PORT: "8443"
       LAB_PUBLIC_HOST: "${COORDINATOR_PUBLIC_HOST:-localhost}"
+      LAB_KINESCOPE_ONLY: "1"
     ports:
       - "${COORDINATOR_PORT:-8443}:8443"
     volumes:

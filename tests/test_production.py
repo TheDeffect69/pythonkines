@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import production_entrypoint
+from coordinator import Coordinator, Problem
 
 
 class ProductionEntrypointTests(unittest.TestCase):
@@ -41,6 +42,7 @@ class ProductionEntrypointTests(unittest.TestCase):
             self.assertNotIn("mock_service.py", command)
             self.assertEqual(environment["LAB_WORKER_TOKENS"], "{}")
             self.assertTrue(environment["LAB_ADMIN_TOKEN"])
+            self.assertEqual(environment["LAB_KINESCOPE_ONLY"], "1")
 
     def test_generates_certificate_for_public_ip(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -53,6 +55,21 @@ class ProductionEntrypointTests(unittest.TestCase):
             self.assertTrue(cert.is_file())
             self.assertTrue(key.is_file())
             self.assertIn("IP:192.0.2.10", " ".join(run.call_args.args[0]))
+
+    def test_production_mode_rejects_fixture_jobs(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+                os.environ, {"LAB_KINESCOPE_ONLY":"1"}):
+            coordinator = Coordinator(Path(directory) / "state.sqlite")
+            try:
+                with coordinator.transaction() as database:
+                    with self.assertRaisesRegex(Problem, "Kinescope"):
+                        coordinator.create_job(database, {"source_mode":"range", "range":"[0,1]"}, "operator")
+                    job = coordinator.create_job(database, {
+                        "source_mode":"kinescope_project", "project_id":"real-project"
+                    }, "operator")
+                self.assertEqual(job["source_mode"], "kinescope_project")
+            finally:
+                coordinator.close()
 
 
 if __name__ == "__main__":
