@@ -1,5 +1,56 @@
 # Установка и эксплуатация
 
+## Production-координатор на Ubuntu
+
+Используйте последнюю доступную Ubuntu с Docker Engine и плагином Docker Compose. Способ установки
+Docker берите из [актуальной инструкции Docker для Ubuntu](https://docs.docker.com/engine/install/ubuntu/).
+Проверьте установку:
+
+```console
+docker --version
+docker compose version
+```
+
+Скачайте репозиторий и укажите адрес, по которому браузер и удалённые агенты будут
+обращаться к координатору:
+
+```console
+git clone https://github.com/TheDeffect69/pythongorb.git
+cd pythongorb
+cp .env.example .env
+nano .env
+docker compose up -d --build
+```
+
+В `.env` замените `COORDINATOR_PUBLIC_HOST` на реальный DNS-адрес или IP машины. Это значение попадает в
+SAN автоматически создаваемого TLS-сертифика. Если адрес изменился, не удаляйте весь volume:
+замените только файлы в `/data/tls` на правильный сертификат и ключ.
+
+Откройте TCP-порт `8443` только для адресов операторов и агентов. Проверьте статус и получите
+токен администратора:
+
+```console
+docker compose ps
+docker compose exec coordinator cat /data/credentials.json
+```
+
+Откройте `https://<COORDINATOR_PUBLIC_HOST>:8443`, войдите с ключом `admin` и сохраните действующий API-токен
+Kinescope через «Настройки Kinescope». В production-контейнере нет mock-источника и локальных агентов.
+
+Полезные команды:
+
+```console
+docker compose logs -f coordinator
+docker compose restart coordinator
+docker compose down
+docker compose pull
+docker compose up -d --build
+```
+
+База SQLite, ключи ролей, TLS-материалы и токен Kinescope хранятся в volume
+`pythongorb-coordinator-data`. Команда `docker compose down` его сохраняет. Не используйте `docker compose down -v`,
+пока не создана резервная копия volume.
+
 ## Один компьютер
 
 Скопируйте каталог проекта, убедитесь, что `python --version` показывает 3.11 или новее, и запустите `python demo.py`. Оба HTTP-сервиса слушают loopback. Требуются два свободных TCP-порта и доступ на запись в каталог состояния. Установка зависимостей из сети не нужна. Для группы на одном стенде выдавайте участникам только тот ключ, который соответствует их роли.
