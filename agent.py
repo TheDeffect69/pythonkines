@@ -935,9 +935,15 @@ def main():
     parser.add_argument("--download-rps", type=int, default=0)
     parser.add_argument("--max-connections", type=int, default=512)
     args = parser.parse_args()
-    token = os.environ.get("LAB_WORKER_TOKEN")
+    token = os.environ.get("LAB_WORKER_TOKEN", "")
+    token_file = os.environ.get("LAB_WORKER_TOKEN_FILE")
+    if not token and token_file:
+        try:
+            token = Path(token_file).read_text(encoding="ascii").strip()
+        except OSError:
+            parser.error("LAB_WORKER_TOKEN_FILE is not readable")
     if not token:
-        parser.error("LAB_WORKER_TOKEN is required")
+        parser.error("LAB_WORKER_TOKEN or LAB_WORKER_TOKEN_FILE is required")
     if args.source == "kinescope":
         if args.check_public_pages and not args.kinescope_index:
             parser.error("Legacy --check-public-pages requires --kinescope-index")

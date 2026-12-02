@@ -1,0 +1,28 @@
+name: video-lab-agent
+
+services:
+  agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      - --coordinator
+      - "{{ coordinator_url }}"
+      - --source
+      - kinescope
+      - --id
+      - "{{ worker_id }}"
+      - --threads
+      - "{{ worker_threads }}"
+      - --storage
+      - /data
+    environment:
+      LAB_KINESCOPE_TOKEN_FILE: /config/kinescope.token
+      LAB_WORKER_TOKEN_FILE: /config/worker.token
+      SSL_CERT_FILE: /config/coordinator.crt
+    volumes:
+      - /var/lib/video-lab-agent:/data
+      - /opt/video-lab-agent/config:/config:ro
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true

@@ -212,15 +212,17 @@ function renderServerFeedback() {
     const worker=state.workers.find(w=>w.id===record.id);
     let message;
     if (worker?.online) message="на связи · heartbeat "+time(worker.last_heartbeat);
-    else if (record.status==="failed") message=record.error||"создание завершилось ошибкой";
+    else if (record.status==="failed") message=record.detail||record.error||"установка завершилась ошибкой";
+    else if (["queued","installing","waiting"].includes(record.status)) message=record.detail||"выполняется Ansible-установка";
     else if (worker) message="нет связи · последний heartbeat "+time(worker.last_heartbeat);
     else message=record.checkError||"ожидание регистрации и первого heartbeat";
-    rows.push(node("span",record.id+" — "+message));
+    rows.push(node("span",(record.name||record.id)+" · "+record.id+" — "+message));
   }
   box.replaceChildren(...rows);
 }
 async function checkNewServers() {
   if (!admin() || state.tab!=="workers") return;
+  if (state.kinescopeOnly) {renderServerFeedback();return;}
   const waiting=[...newServers.values()].filter(record=>record.status==="starting" &&
     !state.workers.some(w=>w.id===record.id) && !record.pending);
   await Promise.all(waiting.map(async record=>{
@@ -240,8 +242,27 @@ function serverRequestId() {
   const hex=Array.from(b,v=>v.toString(16).padStart(2,"0")).join("");
   return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join("-");
 }
+function updateServerAuth() {
+  const form=el("server-form"), key=form.elements.auth_type.value==="key";
+  el("server-password-field").hidden=key;
+  el("server-key-field").hidden=!key;
+  form.elements.password.disabled=key;
+  form.elements.password.required=state.kinescopeOnly&&!key;
+  form.elements.private_key.disabled=!key;
+  form.elements.private_key.required=state.kinescopeOnly&&key;
+}
+el("server-form").elements.auth_type.onchange=updateServerAuth;
 formAction("server-form",async form=>{
   const threads=Number(form.get("threads")), token=state.token;
+  if (state.kinescopeOnly) {
+    const payload={request_id:serverRequestId(),name:form.get("server_name").trim(),host:form.get("host").trim(),
+      port:Number(form.get("port")),user:form.get("user").trim(),auth_type:form.get("auth_type"),threads,
+      password:form.get("password")||"",private_key:form.get("private_key")||"",sudo_password:form.get("sudo_password")||""};
+    const reply=await request("/servers","POST",payload);
+    if (state.token!==token) return;
+    newServers.set(reply.id,reply);state.worker=reply.id;renderServerFeedback();
+    return;
+  }
   if (!serverSubmission || serverSubmission.threads!==threads) serverSubmission={threads,request_id:serverRequestId()};
   const payload=serverSubmission;
   const reply=await request("/servers","POST",payload);
@@ -249,7 +270,22 @@ formAction("server-form",async form=>{
   newServers.set(reply.id,{...reply,payload});
   serverSubmission=null; state.worker=reply.id;renderServerFeedback();
 });
-el("add-server").onclick=()=>openDialog("server-dialog");
+el("add-server").onclick=()=>{
+  const form=el("server-form"), remote=el("remote-server-fields");
+  form.reset();form.elements.threads.value=4;
+  remote.hidden=!state.kinescopeOnly;
+  el("remote-server-help").hidden=!state.kinescopeOnly;
+  for (const field of remote.elements||remote.querySelectorAll("input,select,textarea")) field.disabled=!state.kinescopeOnly;
+  if (state.kinescopeOnly) {
+    form.elements.auth_type.disabled=false;
+    el("server-title").textContent="Установить агент на Linux-сервер";
+    el("server-submit").textContent="Установить через Ansible";
+  } else {
+    el("server-title").textContent="Добавить рабочий сервер";
+    el("server-submit").textContent="Создать сервер";
+  }
+  updateServerAuth();openDialog("server-dialog");
+};
 el("provider-settings").onclick=async()=>{
   const status=el("provider-status");
   status.textContent="Загружаем настройки…";
@@ -548,9 +584,16 @@ async function refresh() {
   state.busy=true;
   const generation=state.generation;
   try {
-    const [jobs,workers]=await Promise.all([request("/jobs"),request("/workers")]);
+    const requests=[request("/jobs"),request("/workers")];
+    if (admin()&&state.kinescopeOnly) requests.push(request("/servers"));
+    const [jobs,workers,deployments=[]]=await Promise.all(requests);
     if (generation!==state.generation) return;
     state.jobs=jobs;state.workers=workers;
+    if (state.kinescopeOnly) {
+      const active=new Set(deployments.map(record=>record.id));
+      for (const id of newServers.keys()) if (!active.has(id)) newServers.delete(id);
+      for (const record of deployments) newServers.set(record.id,record);
+    }
     if (!jobs.some(j=>j.id===state.job)) {state.job=jobs[0]?.id??null;state.offset=0;}
     if (!workers.some(w=>w.id===state.worker)) state.worker=workers[0]?.id??null;
     renderOverview();

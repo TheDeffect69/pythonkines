@@ -1,0 +1,108 @@
+---
+- name: Deploy video laboratory agent
+  hosts: all
+  become: true
+  gather_facts: true
+  vars:
+    agent_root: /opt/video-lab-agent
+    agent_data: /var/lib/video-lab-agent
+  tasks:
+    - name: Require a Linux target
+      ansible.builtin.assert:
+        that:
+          - ansible_system == "Linux"
+        fail_msg: "The remote agent requires Linux"
+
+    - name: Install Docker and Compose
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - docker.io
+          - docker-compose-v2
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Start Docker
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Create agent directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - {path: "{{ agent_root }}", owner: root, group: root, mode: "0755"}
+        - {path: "{{ agent_root }}/config", owner: "10001", group: "10001", mode: "0700"}
+        - {path: "{{ agent_root }}/migrations", owner: root, group: root, mode: "0755"}
+        - {path: "{{ agent_data }}", owner: "10001", group: "10001", mode: "0700"}
+
+    - name: Copy agent Python sources
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../{{ item }}"
+        dest: "{{ agent_root }}/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - agent.py
+        - provider_settings.py
+        - server_fleet.py
+        - storage.py
+
+    - name: Copy database migrations needed by imported modules
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../migrations/"
+        dest: "{{ agent_root }}/migrations/"
+        owner: root
+        group: root
+        mode: preserve
+
+    - name: Install agent container definition
+      ansible.builtin.template:
+        src: "{{ item.src }}"
+        dest: "{{ agent_root }}/{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - {src: Dockerfile.agent.j2, dest: Dockerfile}
+        - {src: docker-compose.agent.yml.j2, dest: docker-compose.yml}
+
+    - name: Install coordinator trust certificate
+      ansible.builtin.copy:
+        src: "{{ coordinator_cert_file }}"
+        dest: "{{ agent_root }}/config/coordinator.crt"
+        owner: "10001"
+        group: "10001"
+        mode: "0644"
+
+    - name: Install worker credential
+      ansible.builtin.copy:
+        content: "{{ worker_token }}"
+        dest: "{{ agent_root }}/config/worker.token"
+        owner: "10001"
+        group: "10001"
+        mode: "0600"
+      no_log: true
+
+    - name: Install Kinescope credential
+      ansible.builtin.copy:
+        src: "{{ kinescope_token_file }}"
+        dest: "{{ agent_root }}/config/kinescope.token"
+        owner: "10001"
+        group: "10001"
+        mode: "0600"
+      no_log: true
+
+    - name: Build and start remote agent container
+      ansible.builtin.command:
+        cmd: docker compose up -d --build --remove-orphans
+        chdir: "{{ agent_root }}"
+      register: compose_result
+      changed_when: "'Started' in compose_result.stderr or 'Created' in compose_result.stderr or 'Building' in compose_result.stderr"

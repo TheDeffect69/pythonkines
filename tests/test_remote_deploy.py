@@ -1,0 +1,99 @@
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import provider_settings
+import remote_deploy
+from coordinator import Coordinator
+
+
+class RemoteDeployTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.environment = patch.dict(os.environ, {
+            "LAB_KINESCOPE_ONLY":"1",
+            "LAB_PUBLIC_URL":"https://coordinator.test:8443",
+            "LAB_KINESCOPE_TOKEN_FILE":str(self.root / "kinescope.token"),
+        })
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        provider_settings.save_token(self.root / "kinescope.token", "real-kinescope-token")
+        tls = self.root / "tls"
+        tls.mkdir()
+        (tls / "server.crt").write_text("certificate", encoding="ascii")
+        self.svc = Coordinator(self.root / "state.sqlite")
+        self.addCleanup(self.svc.close)
+
+    @staticmethod
+    def request(**changes):
+        data = {
+            "request_id":"b91d4714-9f2d-4778-84cf-c8b13ccb137a",
+            "name":"Worker one", "host":"192.0.2.20", "port":22,
+            "user":"ubuntu", "auth_type":"password", "password":"ssh-secret",
+            "private_key":"", "sudo_password":"", "threads":8,
+        }
+        data.update(changes)
+        return data
+
+    def test_queue_keeps_only_worker_token_hash_and_is_idempotent(self):
+        with patch("remote_deploy.secrets.token_urlsafe", return_value="worker-secret"), \
+             patch("remote_deploy.threading.Thread.start") as start:
+            with self.svc.transaction() as database:
+                first = remote_deploy.queue(self.svc, database, self.request(), "administrator")
+            with self.svc.transaction() as database:
+                second = remote_deploy.queue(self.svc, database, self.request(), "administrator")
+                columns = {row[1] for row in database.execute("PRAGMA table_info(managed_servers)")}
+                authenticated = remote_deploy.worker_for_token(database, "worker-secret")
+                rejected = remote_deploy.worker_for_token(database, "wrong-secret")
+            self.assertEqual(first["id"], second["id"])
+            self.assertEqual(authenticated, first["id"])
+            self.assertIsNone(rejected)
+            self.assertNotIn("password", columns)
+            self.assertNotIn("private_key", columns)
+            self.assertNotIn("token", first)
+            self.assertEqual(start.call_count, 1)
+
+    def test_validation_requires_matching_authentication_material(self):
+        with self.assertRaises(remote_deploy.DeployError):
+            remote_deploy.validate(self.request(password=""))
+        key = "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----"
+        values = remote_deploy.validate(self.request(auth_type="key", password="", private_key=key))
+        self.assertEqual(values["auth_type"], "key")
+        self.assertEqual(values["private_key"], key)
+
+    def test_ansible_credentials_exist_only_in_temporary_workspace(self):
+        observed = {}
+        def completed(arguments, **kwargs):
+            inventory_path = Path(arguments[arguments.index("-i") + 1])
+            variables_path = Path(arguments[arguments.index("--extra-vars") + 1][1:])
+            observed["inventory_path"] = inventory_path
+            observed["variables_path"] = variables_path
+            observed["inventory"] = json.loads(inventory_path.read_text(encoding="utf-8"))
+            observed["variables"] = json.loads(variables_path.read_text(encoding="utf-8"))
+            return subprocess.CompletedProcess(arguments, 0, "ok", "")
+        server = {
+            "id":"remote-test", "host":"192.0.2.20", "port":22, "user":"ubuntu",
+            "auth_type":"password", "threads":4,
+        }
+        credentials = {
+            "worker_token":"worker-secret", "kinescope_token":"real-kinescope-token",
+            "password":"ssh-secret", "private_key":"", "sudo_password":"",
+        }
+        with patch("remote_deploy.subprocess.run", side_effect=completed):
+            remote_deploy.run_ansible(server, credentials, "https://coordinator.test:8443",
+                                      self.root / "tls" / "server.crt", self.root / "kinescope.token")
+        host = observed["inventory"]["all"]["hosts"]["target"]
+        self.assertEqual(host["ansible_password"], "ssh-secret")
+        self.assertEqual(observed["variables"]["worker_token"], "worker-secret")
+        self.assertFalse(observed["inventory_path"].exists())
+        self.assertFalse(observed["variables_path"].exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

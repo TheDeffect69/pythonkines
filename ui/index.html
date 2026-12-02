@@ -128,9 +128,20 @@
   </form></dialog>
   <dialog id="server-dialog" aria-labelledby="server-title"><form id="server-form">
     <h2 id="server-title">Добавить рабочий сервер</h2>
+    <div id="remote-server-fields" class="form-grid" hidden>
+      <label>Название<input name="server_name" maxlength="120" placeholder="Агент 1"></label>
+      <label>IP или DNS<input name="host" maxlength="253" placeholder="192.0.2.20"></label>
+      <label>SSH-порт<input name="port" type="number" min="1" max="65535" value="22"></label>
+      <label>SSH-пользователь<input name="user" maxlength="64" placeholder="ubuntu"></label>
+      <label>Способ входа<select name="auth_type"><option value="password">Пароль</option><option value="key">SSH-ключ</option></select></label>
+      <label id="server-password-field">Пароль<input name="password" type="password" autocomplete="off"></label>
+      <label id="server-key-field" hidden>Приватный SSH-ключ<textarea name="private_key" rows="6" autocomplete="off" spellcheck="false"></textarea></label>
+      <label>Пароль sudo (если отличается)<input name="sudo_password" type="password" autocomplete="off"></label>
+    </div>
     <label>Число потоков<input name="threads" type="number" min="1" max="512" value="4" required></label>
+    <p id="remote-server-help" class="hint" hidden>Пароль или ключ используются только во время Ansible-установки и не сохраняются.</p>
     <p class="form-error" role="alert"></p>
-    <div class="actions"><button type="button" data-close>Отмена</button><button class="primary">Создать сервер</button></div>
+    <div class="actions"><button type="button" data-close>Отмена</button><button id="server-submit" class="primary">Создать сервер</button></div>
   </form></dialog>
   <dialog id="provider-dialog" aria-labelledby="provider-title"><form id="provider-form">
     <h2 id="provider-title">Настройки Kinescope</h2>

@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install --no-install-recommends --yes ca-certificates gosu openssl \
+    && apt-get install --no-install-recommends --yes ansible-core ca-certificates gosu openssh-client openssl sshpass \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 lab \
     && useradd --uid 10001 --gid lab --create-home --shell /usr/sbin/nologin lab
@@ -14,6 +14,7 @@ RUN apt-get update \
 COPY --chown=lab:lab *.py ./
 COPY --chown=lab:lab migrations ./migrations
 COPY --chown=lab:lab ui ./ui
+COPY --chown=lab:lab ansible ./ansible
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh \

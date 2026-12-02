@@ -26,6 +26,7 @@ import lifecycle
 import provider_settings
 import gallery
 import job_deletion
+import remote_deploy
 import server_fleet
 from storage import connect, initialize
 
@@ -1100,6 +1101,10 @@ class Handler(BaseHTTPRequestHandler):
             for token,identity in self.server.tokens.items():
                 if hmac.compare_digest(header[7:],token):
                     return identity
+            with self.server.svc.transaction(False) as db:
+                remote_worker = remote_deploy.worker_for_token(db, header[7:])
+            if remote_worker:
+                return "agent", remote_worker
             fleet_identity = server_fleet.identify_local_worker(header[7:])
             if fleet_identity:
                 return fleet_identity
@@ -1243,6 +1248,12 @@ class Handler(BaseHTTPRequestHandler):
             require("viewer")
             if p==["me"]:
                 return {"role":role, "kinescope_only":svc.kinescope_only}
+            if p==["servers"]:
+                require("administrator")
+                return remote_deploy.list_servers(db) if svc.kinescope_only else []
+            if len(p)==2 and p[0]=="servers":
+                require("administrator")
+                return remote_deploy.get_server(db,identifier(p[1]))
             if p == ["gallery"]:
                 term = q.get("q", [""])[0]
                 if len(term) > 256:
@@ -1304,9 +1315,13 @@ class Handler(BaseHTTPRequestHandler):
                                  wid,page_param(q,"limit",60,5000))]
         elif p == ["servers"] and method == "POST":
             require("administrator")
-            result = server_fleet.create_local_worker(db, data)
-            if result.get("created"):
-                audit(db,actor,"server.create",worker=result["id"])
+            if svc.kinescope_only:
+                result = remote_deploy.queue(svc,db,data,actor)
+                audit(db,actor,"server.deploy",worker=result["id"])
+            else:
+                result = server_fleet.create_local_worker(db, data)
+                if result.get("created"):
+                    audit(db,actor,"server.create",worker=result["id"])
             return result
         elif p==["workers","register"] and method=="POST":
             if role!="agent":
@@ -1342,7 +1357,7 @@ class Handler(BaseHTTPRequestHandler):
             self.dispatch()
         except Problem as exc:
             self.response(exc.code,{"error":str(exc)})
-        except (gallery.GalleryError, server_fleet.FleetError) as exc:
+        except (gallery.GalleryError, server_fleet.FleetError, remote_deploy.DeployError) as exc:
             self.response(exc.status, {"error": str(exc)})
         except sqlite3.OperationalError:
             self.response(503,{"error":"Хранилище временно недоступно"})
