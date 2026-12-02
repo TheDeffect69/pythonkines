@@ -18,6 +18,15 @@ from deploy import worker_release
 
 
 class InfrastructureTests(unittest.TestCase):
+    def test_demo_coordinator_reloads_rotated_admin_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = {"LAB_FLEET_STATE": directory, "LAB_FLEET_KEY": "supervisor", "LAB_ADMIN_TOKEN": "old"}
+            (Path(directory) / "credentials.json").write_text(json.dumps({"admin": "new", "viewer": "reader"}))
+            identities = auth_tokens(env)
+            self.assertNotIn("old", identities)
+            self.assertEqual(identities["new"], ("administrator","administrator"))
+            self.assertEqual(identities["reader"], ("viewer","viewer"))
+
     def test_named_users_and_token_rotation(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "users.json"

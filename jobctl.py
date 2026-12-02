@@ -15,7 +15,7 @@ from coordinator import Problem, identifier, integer, job_config, parse_range
 
 
 ROOT = Path(__file__).resolve().parent
-JOB_KEYS = {"name","range","threads","chunk_size","global_rate_limit_rps","check_rps","download_rps",
+JOB_KEYS = {"name","range","source_mode","project_id","threads","chunk_size","global_rate_limit_rps","check_rps","download_rps",
             "request_timeout_seconds","max_retries","min_free_space_gb","max_seconds","max_items",
             "stop_on_consecutive_missing"}
 WORKER_SETTINGS = {"threads","worker_rps","check_rps","download_rps","min_free_space_gb"}
@@ -142,9 +142,14 @@ def run_agent(args, nodes):
     if not Path(local_root).is_absolute():
         raise ValueError("Каталог агента должен быть абсолютным путём для системы узла")
     # Job and worker RPS are enforced by permits at the coordinator, including live edits.
-    return subprocess.call([sys.executable,str(ROOT/"agent.py"),"--id",args.id,"--source",args.source,
-                            "--coordinator",args.coordinator,"--storage",local_root,"--threads",str(args.capacity),
-                            "--max-connections",str(args.capacity),"--heartbeat",str(args.heartbeat)])
+    command = [sys.executable,str(ROOT/"agent.py"),"--id",args.id,"--source",args.source,
+               "--coordinator",args.coordinator,"--storage",local_root,"--threads",str(args.capacity),
+               "--max-connections",str(args.capacity),"--heartbeat",str(args.heartbeat)]
+    if getattr(args, "shared_storage", False):
+        command.append("--shared-storage")
+    if getattr(args, "check_public_pages", False):
+        command.append("--check-public-pages")
+    return subprocess.call(command)
 
 
 def main(argv=None):
@@ -170,6 +175,8 @@ def main(argv=None):
     worker.add_argument("--id",required=True)
     worker.add_argument("--coordinator",default="http://127.0.0.1:8090")
     worker.add_argument("--source",default="http://127.0.0.1:8091")
+    worker.add_argument("--shared-storage",action="store_true")
+    worker.add_argument("--check-public-pages",action="store_true")
     worker.add_argument("--capacity",type=int,default=512,help="Предельная параллельность узла")
     worker.add_argument("--heartbeat",type=float,default=2)
     args=parser.parse_args(argv)

@@ -129,7 +129,7 @@ class FaultTests(unittest.TestCase):
             with patch.object(worker.metrics,"snapshot",return_value={"free_space_gb":0}):
                 worker.heartbeat()
             self.assertIsNone(post("lease", {})["chunk"])
-            part = root/"7"/"7"/"video.mp4.part"
+            part = root/"jobs"/str(jid)/"7"/"7"/"video.mp4.part"
             self.assertEqual(part.read_bytes(), DATA[:65536])
             target = part.with_suffix("")
             self.assertFalse(target.exists())

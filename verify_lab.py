@@ -187,7 +187,9 @@ def recovery(lab):
     events = lab.request(path+"/events?limit=1000")
     ensure(any(e["code"] == "429" for e in events), "missing rate limit event")
     counts = Counter(i["status"] for i in rows)
-    ensure(sum(1 for f in lab.folder.glob("worker-*/*/*/video.mp4")) == counts["completed"],"duplicate files")
+    reported = {Path(item["file"]["storage_path"]) for item in rows if item["status"] == "completed"}
+    published = {f for f in lab.folder.glob("worker-*/**/video.*") if f.is_file() and f.suffix != ".part"}
+    ensure(len(reported) == counts["completed"] and published == reported, "published files differ from confirmed results")
     # Hold the first chunk using a reserve larger than every measured local disk.
     disk = lab.job(range="[100,111]", chunk_size=2, threads=1, rate_limit=5,
                    min_free_space_gb=1_000_000_000)

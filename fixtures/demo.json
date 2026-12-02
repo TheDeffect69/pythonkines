@@ -8,6 +8,7 @@
     "4": {"download_allowed": false},
     "5": {"media_statuses": [404]},
     "6": {"size": 524288, "interrupt_downloads": 1},
-    "7": {"size": 131072, "interrupt_downloads": 1, "allow_range": false}
+    "7": {"size": 131072, "interrupt_downloads": 1, "allow_range": false},
+    "8": {"preview": true}
   }
 }

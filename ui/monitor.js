@@ -41,9 +41,16 @@ class LabMonitor {
         alert("heartbeat",label,"heartbeat задержан");
       if (m.cpu_percent>=90 || (m.ram_total_bytes>0 && m.ram_used_bytes/m.ram_total_bytes>=0.9))
         alert("resources",label,"загрузка CPU или RAM достигла 90 %");
-      const affected=jobs.filter(j=>j.status==="running" && (!j.worker_ids?.length || j.worker_ids.includes(w.id)) &&
-        m.free_space_gb!=null && m.free_space_gb<j.min_free_space_gb);
-      if (affected.length) alert("disk",label,"свободное место ниже резерва заданий "+affected.map(j=>j.id).join(", "));
+      const reserve = w.min_free_space_gb ?? 0;
+      if (m.storage_writable === false) alert("storage",label,"агент не может записать файл в каталог jobs");
+      const affected = jobs.filter(j => {
+        if (j.status !== "running" || (j.worker_ids?.length && !j.worker_ids.includes(w.id))) return false;
+        const jobReserve = j.worker_settings?.[w.id]?.min_free_space_gb ?? j.min_free_space_gb ?? 0;
+        return m.free_space_gb != null && m.free_space_gb < Math.max(reserve, jobReserve);
+      });
+      if (affected.length) alert("disk",label,"не хватает места для заданий "+affected.map(j=>j.id).join(", "));
+      else if (m.disk_blocked || (m.free_space_gb != null && m.free_space_gb < reserve))
+        alert("disk",label,"не хватает места для загрузки");
       if (!Number.isFinite(m.http_requests) || !Number.isFinite(w.last_heartbeat)) continue;
       const key="worker/"+w.id;
       live.add(key);

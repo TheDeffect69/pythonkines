@@ -10,6 +10,15 @@ const worker = patch => ({
   id:"w", enabled:true, online:true, last_heartbeat:1000, heartbeat_interval_seconds:10,
   version:"1.0", expected_agent_version:"1.0", ...patch
 });
+
+test("free disk warnings use worker and per-job reserves", () => {
+  const monitor = new LabMonitor();
+  const node = worker({min_free_space_gb:20, metrics:{free_space_gb:10}});
+  assert.ok(monitor.evaluate([job({min_free_space_gb:0})],[node],1000).some(a => a.kind === "disk"));
+  const override = job({worker_settings:{w:{min_free_space_gb:2}}});
+  assert.equal(monitor.evaluate([override],[worker({metrics:{free_space_gb:3}})],1000).length,0);
+  assert.ok(monitor.evaluate([],[worker({metrics:{disk_blocked:true}})],1000).some(a => a.kind === "disk"));
+});
 const kinds = results => results.map(a=>a.kind).sort();
 
 test("current thresholds, eligibility and offline distinction",()=>{

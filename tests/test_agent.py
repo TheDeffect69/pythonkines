@@ -8,6 +8,7 @@ from pathlib import Path
 
 from agent import Cancelled, Fixture, SourceError, Worker, delay_for, download, retry_seconds
 from mock_service import MockServer, fixture_chunks
+from provider_settings import save_token
 
 
 class TestAgent(unittest.TestCase):
@@ -32,6 +33,16 @@ class TestAgent(unittest.TestCase):
                         kw.get("sha", self.sha), self.root, 5, kw.get("reserve", 0),
                         self.charges.append, kw.get("cancel", lambda: None))
 
+    def test_running_worker_reloads_changed_catalog_credentials(self):
+        config = self.root / "kinescope.token"
+        save_token(config, "first-test-key")
+        worker = Worker(None, self.source, "worker-1", 2, self.root, 2, provider_file=config)
+        self.assertEqual(worker.kinescope.token, "first-test-key")
+        save_token(config, "second-test-key")
+        worker.post = lambda action, payload: {}
+        worker.heartbeat()
+        self.assertEqual(worker.kinescope.token, "second-test-key")
+
     def test_resume_after_interruption_and_idempotent_replay(self):
         self.server.config["items"]["1234"]["interrupt_downloads"] = 1
         with self.assertRaisesRegex(SourceError, "short_download|interrupted_download"):
@@ -53,6 +64,16 @@ class TestAgent(unittest.TestCase):
         folder.mkdir(parents=True)
         (folder / "video.mp4.part").write_bytes(self.data[:17])
         self.assertEqual(self.fetch().read_bytes(), self.data)
+
+    def test_shared_storage_reuses_file_after_unconfirmed_publication(self):
+        first = download(self.source, "/files/1234", self.item, len(self.data), self.sha,
+                         self.root, 5, 0, self.charges.append, lambda: None, shared_worker="first")
+        second = download(self.source, "/files/1234", self.item, len(self.data), self.sha,
+                          self.root, 5, 0, self.charges.append, lambda: None, shared_worker="second")
+        self.assertEqual(first, second)
+        self.assertEqual(second.read_bytes(), self.data)
+        self.assertEqual(list(self.root.rglob("video.mp4")), [first])
+        self.assertEqual(self.charges, ["download"])
 
     def test_checksum_failure_never_commits(self):
         with self.assertRaisesRegex(SourceError, "checksum_mismatch"):

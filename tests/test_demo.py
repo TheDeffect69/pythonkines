@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest.mock import patch
@@ -28,7 +29,7 @@ class LauncherTest(unittest.TestCase):
             (root / "seminar.webm").write_bytes(b"operator-owned-file")
             state = root / "state"
             token = demo.credentials(state)["operator"]
-            start_args = ["demo.py","--state",str(state),"--catalog",str(manifest),
+            start_args = ["demo.py","--state",str(state),"--catalog",str(manifest),"--kinescope",
                           "--port",str(api_port),"--mock-port",str(source_port)]
             errors = []
             handlers = {}
@@ -58,11 +59,21 @@ class LauncherTest(unittest.TestCase):
                     time.sleep(0.2)
                 self.fail("demo readiness or completion timeout")
 
-            with patch("sys.argv",start_args), patch("demo.signal.signal",handlers.__setitem__):
+            with (patch("sys.argv",start_args), patch("demo.signal.signal",handlers.__setitem__),
+                  patch.dict("os.environ", LAB_KINESCOPE_TOKEN=""), patch("sys.stdin.isatty",return_value=True),
+                  patch("demo.getpass.getpass",return_value="test-provider-token") as prompt):
                 thread = threading.Thread(target=run)
                 thread.start()
                 try:
                     wait_for(lambda:len(api("workers")) == 3)
+                    prompt.assert_called_once()
+                    self.assertTrue(all(w["workspace_kinescope"] for w in api("workers")))
+                    # The coordinator rejects its own provider key in the project-ID field.
+                    with self.assertRaises(urllib.error.HTTPError) as rejected:
+                        api("jobs", {"source_mode":"kinescope_project","project_id":"test-provider-token"})
+                    with rejected.exception as error:
+                        self.assertEqual(error.code,400)
+                        self.assertIn("API-токен",json.load(error)["error"])
                     job = api("jobs",{"range":"[1,3]","chunk_size":1})
                     path = f"jobs/{job['id']}"
                     api(path + "/start", {})

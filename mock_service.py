@@ -41,6 +41,8 @@ class MockServer(ThreadingHTTPServer):
         super().__init__(address, MockHandler)
         self.config = config or {}
         self.catalog = catalog
+        self.preview = (MediaCatalog(Path(__file__).parent / "fixtures" / "preview.json")
+                        if any(item.get("preview") for item in self.config.get("items", {}).values()) else None)
         self.lock = threading.Lock()
         self.attempts = Counter()
         self.active = 0
@@ -103,6 +105,9 @@ class MockHandler(BaseHTTPRequestHandler):
         config = self.server.config
         case = self.server.scenario(item_id)
         time.sleep(case.get("delay_ms", config.get("delay_ms", 0)) / 1000)
+        if case.get("preview"):
+            self.server.preview.serve(self, route, item_id)
+            return
         sequence = case.get(route + "_statuses", [])
         status = sequence[min(attempt, len(sequence)) - 1] if sequence else 200
         if not case and config.get("missing_every", 0) and item_id % config["missing_every"] == 0:

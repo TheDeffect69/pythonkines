@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from coordinator import Coordinator, Problem, capacity_chunk
+from agent import Worker
 
 
 class SchedulingTests(unittest.TestCase):
@@ -26,6 +27,19 @@ class SchedulingTests(unittest.TestCase):
         job = self.call("create_job", settings, "operator")
         self.call("control",job["id"],"start",{},"operator")
         return job["id"]
+
+    def test_denied_jobs_directory_excludes_worker_until_writable(self):
+        root = Path(self.coordinator.path).parent
+        worker = Worker(None, None, "a", 1, root, 1)
+        worker.post = lambda op, body: self.call("worker_op", "a", op, body)
+        self.job()
+        with patch("agent.tempfile.TemporaryDirectory", side_effect=PermissionError()):
+            worker.heartbeat()
+        self.assertIsNone(self.call("lease","a")["chunk"])
+        self.assertIsNotNone(self.call("lease","b")["chunk"])
+        worker.next_storage_check = 0
+        worker.heartbeat()
+        self.assertIsNotNone(self.call("lease","a")["chunk"])
 
     def permit(self, wid, lease, kind):
         return self.call("worker_op",wid,"permit",

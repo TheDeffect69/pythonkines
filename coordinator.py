@@ -11,6 +11,7 @@ import ntpath
 import os
 import posixpath
 import re
+import secrets
 import sqlite3
 import ssl
 import threading
@@ -22,6 +23,10 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import lifecycle
+import provider_settings
+import gallery
+import job_deletion
+import server_fleet
 from storage import connect, initialize
 
 
@@ -91,7 +96,7 @@ def identifier(value):
     return value
 
 
-JOB_FIELDS = {"name", "range", "threads", "rate_limit", "check_rps", "download_rps", "worker_settings",
+JOB_FIELDS = {"name", "range", "source_mode", "project_id", "threads", "rate_limit", "check_rps", "download_rps", "worker_settings",
               "chunk_size", "worker_ids", "max_retries",
               "request_timeout_seconds", "min_free_space_gb", "max_items", "max_seconds",
               "stop_on_consecutive_missing"}
@@ -139,6 +144,12 @@ def get_job(db, jid):
     if not job:
         raise Problem(404, "Задание не найдено")
     return job
+
+
+def next_id(db, table):
+    # Table names are constants supplied by the three internal insertion sites.
+    return db.execute(f"SELECT max(coalesce((SELECT max(id) FROM {table}),0),last_id)+1 FROM retired_ids WHERE entity=?",
+                      (table,)).fetchone()[0]
 
 
 def get_worker(db, wid):
@@ -246,6 +257,7 @@ class WriterQueue:
 class Coordinator:
     def __init__(self, path, lease_seconds=30, heartbeat_seconds=10):
         self.path = path
+        self.provider_file = provider_settings.token_file(Path(path).resolve().parent)
         self.lease_seconds = lease_seconds
         self.heartbeat_seconds = heartbeat_seconds
         self.writer_queue = WriterQueue()
@@ -294,26 +306,45 @@ class Coordinator:
         for job in rows(db, "SELECT id FROM jobs WHERE status='pausing' AND NOT EXISTS (SELECT 1 FROM range_chunks WHERE job_id=jobs.id AND status='leased')"):
             db.execute("UPDATE jobs SET status='paused',updated_at=? WHERE id=?",(now,job["id"]))
             event(db,"pause","paused",job=job["id"])
-        for job in rows(db, "SELECT id FROM jobs WHERE status='running' AND max_seconds IS NOT NULL AND started_at+max_seconds<=?", now):
+        for job in rows(db, """SELECT id FROM jobs WHERE status='running' AND max_seconds IS NOT NULL
+                            AND coalesce(retry_started_at,started_at)+max_seconds<=?""", now):
             self.finish(db,job["id"],"completed","time_limit")
         # Give freshly started nodes time to register. Finite jobs wait for their fleet.
         cutoff = now - self.lease_seconds - 2 * self.heartbeat_seconds
         offline_jobs = rows(db, """SELECT id FROM jobs j WHERE status='running' AND range_end IS NULL
-            AND started_at<=? AND NOT EXISTS (SELECT 1 FROM workers w
+            AND coalesce(retry_started_at,started_at)<=? AND NOT EXISTS (SELECT 1 FROM workers w
             WHERE w.enabled=1 AND w.last_heartbeat>=? AND (j.restricted_workers=0 OR EXISTS (
                 SELECT 1 FROM job_workers jw WHERE jw.job_id=j.id AND jw.worker_id=w.id)))""",cutoff,cutoff)
         for job in offline_jobs:
             self.finish(db,job["id"],"stopped","no_online_workers")
 
     def finish(self, db, jid, status, reason):
-        db.execute("UPDATE jobs SET status=?,updated_at=? WHERE id=?", (status,time.time(),jid))
+        db.execute("UPDATE jobs SET status=?,updated_at=?,retry_return_state=NULL,retry_started_at=NULL WHERE id=?", (status,time.time(),jid))
         db.execute("""UPDATE range_chunks SET status='cancelled',leased_by=NULL,lease_expires_at=NULL,updated_at=?
                       WHERE job_id=? AND status IN ('queued','leased')""",(time.time(),jid))
+        db.execute("DELETE FROM retry_items WHERE chunk_id IN (SELECT id FROM range_chunks WHERE job_id=?)", (jid,))
+        db.execute("""UPDATE range_chunks SET status=CASE WHEN status_before_retry='done' THEN 'done' ELSE 'cancelled' END,
+                      status_before_retry=NULL WHERE job_id=? AND status_before_retry IS NOT NULL""", (jid,))
         event(db,reason,status,job=jid)
 
     def create_job(self, db, data, actor):
         check_fields(data, JOB_FIELDS)
         start,end = parse_range(data.get("range",""))
+        mode = data.get("source_mode", "range")
+        project = data.get("project_id")
+        if mode not in ("range", "kinescope_range", "kinescope_project"):
+            raise Problem(400, "Неизвестный режим источника")
+        if mode != "range":
+            if not isinstance(project, str) or not re.fullmatch(r"[a-zA-Z0-9-]{1,80}", project):
+                raise Problem(400, "Укажите ID проекта Kinescope")
+            if hmac.compare_digest(project, provider_settings.current_token(self.provider_file)):
+                raise Problem(400, "В поле проекта введён API-токен. Выберите проект из списка.")
+            if mode == "kinescope_range" and end is None:
+                raise Problem(400, "Для сверки каталога укажите верхнюю границу диапазона")
+            if mode == "kinescope_project" and data.get("range") not in (None, ""):
+                raise Problem(400, "В режиме всего проекта диапазон определяется каталогом")
+        elif project is not None:
+            raise Problem(400, "Выберите режим Kinescope для указанного проекта")
         config = job_config(data)
         name = bounded_string(data.get("name","Задание"), "name",120)
         chosen = data.get("worker_ids",[])
@@ -322,7 +353,7 @@ class Coordinator:
         chosen = {identifier(w) for w in chosen}
         for wid in chosen:
             get_worker(db,wid)
-        record = dict(name=name,status="created",range_start=start,range_end=end,next_start=start,
+        record = dict(id=next_id(db,"jobs"),name=name,status="created",source_mode=mode,project_id=project,job_storage=1,range_start=start,range_end=end,next_start=start,
                       restricted_workers=int(bool(chosen)),created_at=time.time(),updated_at=time.time(),**config)
         cur = db.execute(f"INSERT INTO jobs({','.join(record)}) VALUES({','.join('?' for _ in record)})",
                          list(record.values()))
@@ -359,7 +390,7 @@ class Coordinator:
             count = job["range_end"] - job["range_start"] + 1
             total = min(count, total) if total is not None else count
         job["total_items"] = total
-        job["progress_percent"] = min(100, 100 * job["processed"] / total) if total else None
+        job["progress_percent"] = min(100, 100 * job["processed"] / total) if total else (100 if total == 0 and job["status"] == "completed" else None)
         job["eta_seconds"] = None
         if job["range_end"] is not None:
             if job["status"] == "completed":
@@ -367,6 +398,9 @@ class Coordinator:
             elif job["status"] == "running" and job["speed"] > 0:
                 job["eta_seconds"] = max(0, total - job["processed"]) / job["speed"]
         job["worker_ids"]=[r[0] for r in db.execute("SELECT worker_id FROM job_workers WHERE job_id=?",(jid,))]
+        if job["retry_return_state"]:
+            job["retry_pending"] = db.execute("""SELECT count(*) FROM retry_items i JOIN range_chunks c
+                                                 ON c.id=i.chunk_id WHERE c.job_id=?""", (jid,)).fetchone()[0]
         job["worker_settings"]={}
         for member in rows(db, "SELECT * FROM job_workers WHERE job_id=?",jid):
             overrides={key:member[key] for key in WORKER_SETTINGS if member[key] is not None}
@@ -383,6 +417,8 @@ class Coordinator:
     def control(self,db,jid,op,data,actor):
         self.reap(db)
         job=get_job(db,jid)
+        if job["status"] == "deleting":
+            raise Problem(409,"Удаление задания ещё не завершено")
         if op=="edit":
             check_fields(data,{"threads","rate_limit","check_rps","download_rps","min_free_space_gb","worker_ids"})
             config=job_config(data,job)
@@ -405,18 +441,21 @@ class Coordinator:
         elif op=="retry":
             if job["status"] not in ("completed","stopped","paused","failed"):
                 raise Problem(409,"Повтор ошибок доступен для завершённого или приостановленного задания")
-            failed=rows(db,"SELECT chunk_id,min(external_id) AS first_id FROM items WHERE job_id=? AND status='failed' GROUP BY chunk_id",jid)
-            if not failed:
+            if job["retry_return_state"]:
+                raise Problem(409,"Продолжите приостановленный повтор")
+            pending = db.execute("""INSERT INTO retry_items(chunk_id,external_id)
+                                    SELECT chunk_id,external_id FROM items WHERE job_id=? AND status='failed'""", (jid,))
+            if not pending.rowcount:
                 raise Problem(409,"Нет ошибочных элементов")
-            db.execute("DELETE FROM items WHERE job_id=? AND status='failed'",(jid,))
-            for group in failed:
-                db.execute("UPDATE range_chunks SET status='queued',next_id=min(next_id,?),leased_by=NULL WHERE id=?",
-                           (group["first_id"],group["chunk_id"]))
-            db.execute("UPDATE range_chunks SET status='queued' WHERE job_id=? AND status='cancelled'",(jid,))
-            db.execute("UPDATE jobs SET status='running',started_at=?,updated_at=? WHERE id=?",(time.time(),time.time(),jid))
+            db.execute("""UPDATE range_chunks SET status_before_retry=status,status='queued',updated_at=?
+                          WHERE job_id=? AND id IN (SELECT chunk_id FROM retry_items)""", (time.time(), jid))
+            now = time.time()
+            db.execute("""UPDATE jobs SET retry_return_state=status,status='running',retry_started_at=?,updated_at=?
+                          WHERE id=?""", (now, now, jid))
+            event(db,"retry","running",job=jid)
         else:
             allowed={"start":({"created"},"running"),"resume":({"paused"},"running"),
-                     "pause":({"running"},"pausing"),"stop":({"running","paused","pausing","created"},"stopped")}
+                     "pause":({"running"},"pausing"),"stop":({"running","paused","pausing","created","validating"},"stopped")}
             if op not in allowed:
                 raise Problem(404,"Операция не найдена")
             states,status=allowed[op]
@@ -439,6 +478,10 @@ class Coordinator:
                     self.finish(db, jid, "failed", "invalid_saved_configuration")
                     audit(db, actor, op, job=jid)
                     return self.job_summary(db, jid)
+                if job["source_mode"] != "range":
+                    # The catalog thread performs network I/O outside the database writer.
+                    audit(db, actor, op, job=jid)
+                    return self.job_summary(db, jid)
             if op=="stop":
                 db.execute("UPDATE jobs SET status='stopping',updated_at=? WHERE id=?", (time.time(), jid))
                 event(db, "stop", "stopping", job=jid)
@@ -450,6 +493,53 @@ class Coordinator:
                 self.reap(db)
         audit(db,actor,op,job=jid)
         return self.job_summary(db,jid)
+
+    def prepare_catalog(self):
+        """Resume one pending import, including after a coordinator restart."""
+        from agent import Kinescope, SourceError
+        from kinescope_index import fetch_catalog
+        with self.transaction(False) as db:
+            job = row(db, """SELECT * FROM jobs WHERE status='validating' AND source_mode!='range'
+                             ORDER BY id LIMIT 1""")
+        if not job:
+            return
+        error = None
+        entries = []
+        token = provider_settings.current_token(self.provider_file)
+        if not token:
+            error = "missing_kinescope_token"
+        else:
+            try:
+                videos = fetch_catalog(Kinescope({}, token), job["project_id"])
+                for slot, video in enumerate(videos):
+                    if job["source_mode"] == "kinescope_range":
+                        match = re.fullmatch(r"https://kinescope\.io/(0|[1-9][0-9]{0,18})/?", video["play_link"])
+                        if not match:
+                            continue
+                        slot = int(match[1])
+                        if not job["range_start"] <= slot <= job["range_end"]:
+                            continue
+                    entries.append((job["id"], slot, video["video_id"], video["play_link"], video["title"]))
+                if len({entry[1] for entry in entries}) != len(entries):
+                    error = "ambiguous_numeric_link"
+            except SourceError as exc:
+                error = exc.code
+            except (ValueError, KeyError, TypeError, OSError):
+                error = "invalid_catalog"
+        with self.transaction() as db:
+            if not db.execute("SELECT 1 FROM jobs WHERE id=? AND status='validating'", (job["id"],)).fetchone():
+                return
+            if error:
+                db.execute("UPDATE jobs SET catalog_error=? WHERE id=?", (error, job["id"]))
+                self.finish(db, job["id"], "failed", error)
+                return
+            db.executemany("INSERT INTO job_videos(job_id,slot,video_id,play_link,title) VALUES(?,?,?,?,?)", entries)
+            if job["source_mode"] == "kinescope_project":
+                db.execute("UPDATE jobs SET range_end=? WHERE id=?", (len(entries)-1, job["id"]))
+            status = "completed" if job["source_mode"] == "kinescope_project" and not entries else "running"
+            now = time.time()
+            db.execute("UPDATE jobs SET status=?,started_at=?,updated_at=? WHERE id=?", (status, now, now, job["id"]))
+            event(db, "catalog_ready", status, job=job["id"])
 
     def register(self,db,data,actor):
         wid=identifier(data.get("id"))
@@ -463,13 +553,23 @@ class Coordinator:
         old=row(db,"SELECT storage_path FROM workers WHERE id=?",wid)
         inventory=json.loads(os.environ.get("LAB_STORAGE_ROOTS","{}"))
         configured=inventory.get(wid) if isinstance(inventory,dict) else None
-        if old and old["storage_path"]!=path or configured and configured!=path:
+        if configured and configured!=path:
             raise Problem(409,"Путь хранилища отличается от зарегистрированного")
+        if old and old["storage_path"] != path:
+            previous = old["storage_path"]
+            if (server_fleet.trusted_storage_root(wid) != Path(path)
+                    or server_fleet.trusted_storage_root(wid, previous) != Path(previous)):
+                raise Problem(409,"Путь хранилища отличается от зарегистрированного")
+            db.execute("""INSERT OR IGNORE INTO previous_job_storage(job_id,worker_id,storage_path)
+                SELECT DISTINCT job_id,worker_id,? FROM item_state_history
+                WHERE worker_id=? AND status='downloading'""", (previous,wid))
+            db.execute("UPDATE workers SET storage_path=? WHERE id=?", (path,wid))
         threads=integer(data.get("threads",4),"threads",1,512)
         db.execute("""INSERT INTO workers(id,name,version,storage_path,threads,last_heartbeat,registered_at)
                  VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,version=excluded.version,
                  storage_path=excluded.storage_path,threads=excluded.threads,last_heartbeat=excluded.last_heartbeat""",
                    (wid,name,version,path,threads,time.time(),time.time()))
+        db.execute("UPDATE workers SET workspace_kinescope=? WHERE id=?", (data.get("workspace_kinescope") is True, wid))
         # A fresh process cannot resume the old process's transition sequence. Fence it
         # and issue a new generation; confirmed results are excluded from the new lease.
         db.execute("""UPDATE range_chunks SET status='queued',leased_by=NULL,lease_expires_at=NULL,
@@ -517,29 +617,35 @@ class Coordinator:
     def lease(self,db,wid):
         self.reap(db)
         w=get_worker(db,wid)
+        db.execute("DELETE FROM draining_workers WHERE worker_id=?", (wid,))
         if not w["enabled"]:
             return {"chunk":None}
         # Re-send an existing lease if the original response was lost.
         previous=row(db,"SELECT * FROM range_chunks WHERE leased_by=? AND status='leased'",wid)
         if previous:
             return self.lease_payload(db,previous,get_job(db,previous["job_id"]),w)
-        for job in rows(db,"""SELECT * FROM jobs WHERE status='running' AND (restricted_workers=0 OR
+        for job in rows(db,"""SELECT * FROM jobs WHERE status='running' AND (source_mode='range' OR ?=1) AND (restricted_workers=0 OR
                     EXISTS(SELECT 1 FROM job_workers WHERE job_id=jobs.id AND worker_id=?))
-                    ORDER BY last_dispatched_at,id""",wid):
+                    ORDER BY last_dispatched_at,id""",w["workspace_kinescope"],wid):
             local=self.assignment_settings(db, job, w)
             free=w["metrics"].get("free_space_gb",0)
             if type(free) not in (float,int) or free<local["min_free_space_gb"] or self.overloaded(w):
                 continue
-            c=row(db,"SELECT * FROM range_chunks WHERE job_id=? AND status='queued' ORDER BY id LIMIT 1",job["id"])
+            c=row(db,"""SELECT * FROM range_chunks WHERE job_id=? AND status='queued'
+                     AND (? IS NULL OR status_before_retry IS NOT NULL) ORDER BY id LIMIT 1""",
+                  job["id"],job["retry_return_state"])
             if c is None:
+                if job["retry_return_state"]:
+                    self.finish_if_done(db,job)
+                    continue
                 end=self.end_bound(job)
                 if job["next_start"]>end:
                     self.finish_if_done(db,job)
                     continue
                 lo=job["next_start"]
                 hi=min(lo+self.scheduled_size(db, job, w, local["threads"])-1,end)
-                cur=db.execute("""INSERT INTO range_chunks(job_id,range_start,range_end,next_id,status,created_at,updated_at)
-                                VALUES(?,?,?,?,'queued',?,?)""",(job["id"],lo,hi,lo,time.time(),time.time()))
+                cur=db.execute("""INSERT INTO range_chunks(id,job_id,range_start,range_end,next_id,status,created_at,updated_at)
+                                VALUES(?,?,?,?,?,'queued',?,?)""",(next_id(db,"range_chunks"),job["id"],lo,hi,lo,time.time(),time.time()))
                 db.execute("UPDATE jobs SET next_start=? WHERE id=?",(hi+1,job["id"]))
                 cid=cur.lastrowid
             else:
@@ -568,7 +674,25 @@ class Coordinator:
         snapshots = rows(db, """SELECT ts,data FROM worker_metrics WHERE worker_id=? AND ts>=?
                              ORDER BY id DESC LIMIT 8""", worker["id"], fresh_after)
         samples = [(record["ts"], json.loads(record["data"])) for record in reversed(snapshots)]
-        return capacity_chunk(job["chunk_size"], threads, self.lease_seconds, samples)
+        size = capacity_chunk(job["chunk_size"], threads, self.lease_seconds, samples)
+        if job["source_mode"] == "range" or size == 1:
+            return size
+        # Leave each idle eligible catalog worker a share of the unassigned IDs.
+        peers = rows(db, """SELECT w.*, coalesce(jw.min_free_space_gb,?) AS job_reserve
+            FROM workers w LEFT JOIN job_workers jw ON jw.worker_id=w.id AND jw.job_id=?
+            WHERE w.enabled=1 AND w.workspace_kinescope=1 AND w.last_heartbeat>=?
+            AND w.id!=? AND (?=0 OR jw.worker_id IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM range_chunks c WHERE c.leased_by=w.id AND c.status='leased')""",
+            job["min_free_space_gb"],job["id"],time.time()-2*self.heartbeat_seconds,worker["id"],job["restricted_workers"])
+        available = 1
+        for peer in peers:
+            peer["metrics"] = json.loads(peer["metrics"])
+            free = peer["metrics"].get("free_space_gb", 0)
+            if (type(free) in (float,int) and free >= max(peer["job_reserve"],peer["min_free_space_gb"] or 0)
+                    and not self.overloaded(peer)):
+                available += 1
+        remaining = self.end_bound(job) - job["next_start"] + 1
+        return min(size, (remaining + available - 1) // available)
 
     @staticmethod
     def overloaded(w):
@@ -576,7 +700,7 @@ class Coordinator:
         def metric(key):
             val=metrics.get(key)
             return val if type(val) in (int,float) else 0
-        return (bool(metrics.get("overloaded")) or bool(metrics.get("disk_blocked")) or metric("cpu_percent")>=98 or
+        return (metrics.get("storage_writable") is False or bool(metrics.get("overloaded")) or bool(metrics.get("disk_blocked")) or metric("cpu_percent")>=98 or
                 metric("ram_total_bytes")>0 and metric("ram_used_bytes")/metric("ram_total_bytes")>=0.98 or
                 metric("active_checks")+metric("active_downloads")>= (w["thread_override"] or w["threads"]))
 
@@ -589,8 +713,20 @@ class Coordinator:
 
     def lease_payload(self,db,c,job,w):
         c=dict(c)
+        c["job_storage"] = bool(job["job_storage"])
         c.update({k:job[k] for k in ("rate_limit","max_retries","request_timeout_seconds","min_free_space_gb")})
         c.update(self.assignment_settings(db,job,w))
+        if job["source_mode"] != "range":
+            records = rows(db, """SELECT slot,video_id,play_link,title FROM job_videos WHERE job_id=?
+                                  AND slot BETWEEN ? AND ? ORDER BY slot""", job["id"], c["range_start"], c["range_end"])
+            c.update(source_mode=job["source_mode"], project_id=job["project_id"],
+                     source_records={str(r["slot"]): {"video_id":r["video_id"], "play_link":r["play_link"],
+                                     "title":r["title"], "project_id":job["project_id"]} for r in records})
+        if c["status_before_retry"]:
+            pending = {r[0] for r in db.execute("SELECT external_id FROM retry_items WHERE chunk_id=?", (c["id"],))}
+            c["next_id"] = min(pending, default=c["range_end"] + 1)
+            c["skip_ids"] = [eid for eid in range(c["next_id"], c["range_end"] + 1) if eid not in pending]
+            return {"chunk":c}
         c["skip_ids"]=[r[0] for r in db.execute("SELECT external_id FROM items WHERE chunk_id=? AND external_id>=?",
                                                 (c["id"],c["next_id"]))]
         return {"chunk":c}
@@ -612,6 +748,8 @@ class Coordinator:
             raise Problem(400,"Некорректные метрики")
         now=time.time()
         serialized=json.dumps(metrics,allow_nan=False)
+        if type(data.get("workspace_kinescope")) is bool:
+            db.execute("UPDATE workers SET workspace_kinescope=? WHERE id=?", (data["workspace_kinescope"],wid))
         db.execute("UPDATE workers SET last_heartbeat=?,metrics=? WHERE id=?",(now,serialized,wid))
         db.execute("INSERT INTO worker_metrics(worker_id,ts,data) VALUES(?,?,?)",(wid,now,serialized))
         action="idle"
@@ -685,6 +823,14 @@ class Coordinator:
 
     @staticmethod
     def finish_if_done(db,job):
+        if job["retry_return_state"]:
+            if not db.execute("SELECT 1 FROM range_chunks WHERE job_id=? AND status_before_retry IS NOT NULL",
+                              (job["id"],)).fetchone():
+                state = job["retry_return_state"]
+                db.execute("UPDATE jobs SET retry_return_state=NULL,retry_started_at=NULL,status=?,updated_at=? WHERE id=?",
+                           (state,time.time(),job["id"]))
+                event(db,"retry",state,"Повтор ошибочных ID закончен",job=job["id"])
+            return
         if job["next_start"]<=Coordinator.end_bound(job):
             return
         if not db.execute("SELECT 1 FROM range_chunks WHERE job_id=? AND status IN ('queued','leased') LIMIT 1",(job["id"],)).fetchone():
@@ -697,8 +843,12 @@ class Coordinator:
         if status not in FINAL_STATES:
             raise Problem(400,"Нужен итоговый статус ID")
         # The fencing token is checked before idempotency; expired owners cannot alter results.
-        if row(db,"SELECT id FROM items WHERE job_id=? AND external_id=?",c["job_id"],eid):
+        retry_item = c["status_before_retry"] and row(db,
+            "SELECT external_id FROM retry_items WHERE chunk_id=? AND external_id=?",c["id"],eid)
+        if not retry_item and row(db,"SELECT id FROM items WHERE job_id=? AND external_id=?",c["job_id"],eid):
             return {"ok":True,"duplicate":True}
+        if c["status_before_retry"] and not retry_item:
+            raise Problem(409,"ID отсутствует в очереди повтора")
         meta=data.get("metadata") or {}
         info=data.get("file") or {}
         if not isinstance(info,dict) or not isinstance(meta,dict):
@@ -719,6 +869,9 @@ class Coordinator:
         if err:
             err=err if isinstance(err,str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}",err) else "processing_error"
         now=time.time()
+        if retry_item:
+            db.execute("DELETE FROM retry_items WHERE chunk_id=? AND external_id=?", (c["id"], eid))
+            db.execute("DELETE FROM items WHERE job_id=? AND external_id=?", (c["job_id"], eid))
         iid=db.execute("INSERT INTO items(job_id,external_id,chunk_id,worker_id,status,error,ts) VALUES(?,?,?,?,?,?,?)",
                        (c["job_id"],eid,c["id"],wid,status,err,now)).lastrowid
         if meta:
@@ -728,9 +881,9 @@ class Coordinator:
                            (iid,wid,c["attempt"],status,now)).lastrowid
             if info:
                 size=integer(info.get("size",info.get("size_bytes",0)),"size")
-                db.execute("INSERT INTO files(download_id,storage_path,data,size) VALUES(?,?,?,?)",
-                           (did,file_path,json.dumps(info,allow_nan=False),size))
-        if eid==c["next_id"]:
+                db.execute("INSERT INTO files(id,download_id,storage_path,data,size,reported_root) VALUES(?,?,?,?,?,?)",
+                           (next_id(db,"files"),did,file_path,json.dumps(info,allow_nan=False),size,root))
+        if not retry_item and eid==c["next_id"]:
             nxt=eid+1
             for (present,) in db.execute("SELECT external_id FROM items WHERE chunk_id=? AND external_id>=? ORDER BY external_id",(c["id"],nxt)):
                 if present!=nxt:
@@ -767,7 +920,10 @@ class Coordinator:
             return self.progress(db,wid,c,data)
         if op not in ("complete","fail"):
             raise Problem(404,"Неизвестная операция узла")
-        if op=="complete" and c["next_id"]<=c["range_end"]:
+        retry = c["status_before_retry"]
+        unprocessed = (row(db,"SELECT 1 FROM retry_items WHERE chunk_id=?",c["id"]) if retry
+                       else c["next_id"]<=c["range_end"])
+        if op=="complete" and unprocessed:
             raise Problem(409,"В блоке остались необработанные ID")
         new_status="done" if op=="complete" else "queued"
         if op=="fail" and data.get("error")=="insufficient_disk":
@@ -777,10 +933,12 @@ class Coordinator:
             db.execute("UPDATE workers SET metrics=? WHERE id=?",(json.dumps(w["metrics"]),wid))
         db.execute("UPDATE range_chunks SET status=?,leased_by=NULL,lease_expires_at=NULL,updated_at=? WHERE id=?",
                    (new_status,time.time(),c["id"]))
+        if op=="complete" and retry:
+            db.execute("UPDATE range_chunks SET status=?,status_before_retry=NULL WHERE id=?", (retry,c["id"]))
         event(db,op,new_status,job=c["job_id"],worker=wid,chunk=c["id"])
         job=get_job(db,c["job_id"])
         stop=job["stop_on_consecutive_missing"]
-        if op=="complete" and stop:
+        if op=="complete" and stop and not retry:
             # Exclude the unconfirmed suffix; evaluate numeric adjacency, not arrival order.
             boundary=db.execute("SELECT coalesce(min(next_id),?) FROM range_chunks WHERE job_id=? AND status!='done'",
                                 (job["next_start"],job["id"])).fetchone()[0]
@@ -797,6 +955,13 @@ class Coordinator:
 
 def auth_tokens(env):
     tokens={}
+    # A supervised coordinator can restart after the local role keys have been rotated.
+    demo_roles = None
+    if env.get("LAB_FLEET_STATE") and env.get("LAB_FLEET_KEY"):
+        path = Path(env["LAB_FLEET_STATE"]) / "credentials.json"
+        demo_roles = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(demo_roles, dict):
+            raise ValueError("Некорректный файл ключей стенда")
     def add(value,role,actor):
         if (not isinstance(value,str) or not value or not value.isascii()
                 or not value.isprintable() or any(c.isspace() for c in value)):
@@ -805,7 +970,7 @@ def auth_tokens(env):
             raise ValueError("Каждому пользователю и узлу требуется отдельный токен")
         tokens[value]=(role,actor)
     for role,key in (("administrator","ADMIN"),("viewer","VIEWER"),("operator","OPERATOR")):
-        value=env.get(f"LAB_{key}_TOKEN")
+        value=demo_roles.get(key.lower()) if demo_roles is not None else env.get(f"LAB_{key}_TOKEN")
         if value:
             add(value,role,role)
     if env.get("LAB_USERS_FILE"):
@@ -869,7 +1034,8 @@ def select_items(db,jid,query,export=False):
         if key in query:
             filters.append(f"i.{key}=?")
             params.append(query[key][0])
-    sql="""SELECT i.*,m.data AS metadata,f.data AS file FROM items i
+    sql="""SELECT i.*,v.video_id AS source_video_id,m.data AS metadata,f.data AS file FROM items i
+           LEFT JOIN job_videos v ON v.job_id=i.job_id AND v.slot=i.external_id
            LEFT JOIN media_metadata m ON m.item_id=i.id LEFT JOIN downloads d ON d.item_id=i.id
            LEFT JOIN files f ON f.download_id=d.id WHERE """+" AND ".join(filters)+" ORDER BY i.external_id"
     if not export:
@@ -910,6 +1076,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def write_content(self,status,body,content_type):
         self.send_response(status)
+        if getattr(self, "playback_cookie", None):
+            self.send_header("Set-Cookie", self.playback_cookie)
+            self.playback_cookie = None
         self.send_header("Content-Type",content_type)
         self.send_header("Content-Length",str(len(body)))
         self.send_header("Cache-Control","no-store")
@@ -928,6 +1097,9 @@ class Handler(BaseHTTPRequestHandler):
             for token,identity in self.server.tokens.items():
                 if hmac.compare_digest(header[7:],token):
                     return identity
+            fleet_identity = server_fleet.identify_local_worker(header[7:])
+            if fleet_identity:
+                return fleet_identity
         raise Problem(401,"Требуется действующий токен")
 
     def body(self):
@@ -951,15 +1123,26 @@ class Handler(BaseHTTPRequestHandler):
         url=urlsplit(self.path)
         if self.command=="GET" and (url.path=="/" or url.path in ("/ui","/ui/") or url.path.startswith("/ui/")):
             name="index.html" if url.path in ("/","/ui","/ui/") else url.path[4:]
-            if name not in {"index.html","style.css","app.js","monitor.js"} or not (WEB_ROOT/name).is_file():
+            assets = {"index.html", "style.css", "app.js", "monitor.js", "rack.svg", "mark.svg",
+                      "fonts/Manrope-cyrillic.woff2", "fonts/Manrope-latin.woff2",
+                      "fonts/JetBrainsMono-cyrillic.woff2", "fonts/JetBrainsMono-latin.woff2"}
+            if name not in assets or not (WEB_ROOT/name).is_file():
                 raise Problem(404,"Файл не найден")
-            self.send_content(200,(WEB_ROOT/name).read_bytes(),mimetypes.guess_type(name)[0]+"; charset=utf-8")
+            content_type = "font/woff2" if name.endswith(".woff2") else mimetypes.guess_type(name)[0] + "; charset=utf-8"
+            self.send_content(200,(WEB_ROOT/name).read_bytes(),content_type)
             return
         parts=url.path.strip("/").split("/")
         if not parts or parts.pop(0)!="api":
             raise Problem(404,"Маршрут не найден")
-        role,actor=self.authenticate()
         query=parse_qs(url.query,max_num_fields=20)
+        if self.command == "GET" and len(parts) == 3 and parts[0] == "gallery" and parts[2] == "file":
+            file_id = self.job_id(parts[1])
+            gallery.authorize(self, file_id)
+            with self.server.svc.transaction(False) as db:
+                path, size = gallery.lookup(db, file_id)
+            gallery.stream(self, path, size, query.get("download") == ["1"])
+            return
+        role,actor=self.authenticate()
         data={} if self.command=="GET" else self.body()
         svc=self.server.svc
 
@@ -968,6 +1151,62 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem(403,"Недостаточно прав")
 
         method=self.command
+        if method=="DELETE" and len(parts)==2 and parts[0]=="jobs":
+            require("administrator")
+            jid=self.job_id(parts[1])
+            with svc.transaction() as db:
+                job=get_job(db,jid)
+                if job["status"] not in {"created","stopped","completed","failed","paused","deleting"}:
+                    raise Problem(409,"Остановите задание перед удалением файлов.")
+                if db.execute("SELECT 1 FROM range_chunks WHERE job_id=? AND status='leased'", (jid,)).fetchone():
+                    raise Problem(409,"Дождитесь освобождения рабочих блоков.")
+                draining = db.execute("SELECT worker_id FROM draining_workers WHERE job_id=?", (jid,)).fetchall()
+                if draining:
+                    names = ", ".join(w[0] for w in draining)
+                    raise Problem(409,f"Ожидается подтверждение остановки от узлов: {names}. Проверьте связь и повторите удаление.")
+                db.execute("UPDATE jobs SET status='deleting' WHERE id=?", (jid,))
+            with svc.transaction() as db:
+                job=get_job(db,jid)
+                job_deletion.remove(db,job)
+                audit(db,actor,"delete",job=jid)
+            self.response(200,{"deleted":jid})
+            return
+        if parts == ["settings", "kinescope"] and method in ("GET","POST"):
+            require("administrator")
+            try:
+                if method == "POST":
+                    check_fields(data, {"token"})
+                    try:
+                        provider_settings.save_token(svc.provider_file, data.get("token"))
+                    except ValueError as exc:
+                        raise Problem(400,str(exc)) from None
+                configured = bool(provider_settings.current_token(svc.provider_file))
+            except OSError:
+                raise Problem(503,"Не удалось открыть файл настроек Kinescope. Проверьте права на каталог состояния.") from None
+            self.response(200, {"configured":configured})
+            return
+        if method == "GET" and parts == ["kinescope", "projects"]:
+            require("operator")
+            from agent import SourceError
+            from kinescope_index import workspace_projects
+            token = provider_settings.current_token(svc.provider_file)
+            if not token:
+                raise Problem(409, "Токен Kinescope не задан. Войдите как администратор и откройте «Настройки Kinescope».")
+            try:
+                projects = workspace_projects(token)
+            except SourceError as exc:
+                raise Problem(502, f"Kinescope не вернул список проектов ({exc.code}).") from None
+            except (KeyError, ValueError, TypeError):
+                raise Problem(502, "Не удалось прочитать список проектов Kinescope.") from None
+            self.response(200, projects)
+            return
+        if method == "POST" and len(parts) == 3 and parts[0] == "gallery" and parts[2] == "play":
+            require("viewer")
+            file_id = self.job_id(parts[1])
+            with svc.transaction(False) as db:
+                gallery.lookup(db, file_id)
+            self.response(200, gallery.playback(self, file_id))
+            return
         if method=="POST" and len(parts)==3 and parts[0]=="workers" and parts[2]=="service":
             from ssh_control import run_service_action
             wid=identifier(parts[1])
@@ -1001,6 +1240,12 @@ class Handler(BaseHTTPRequestHandler):
             require("viewer")
             if p==["me"]:
                 return {"role":role}
+            if p == ["gallery"]:
+                term = q.get("q", [""])[0]
+                if len(term) > 256:
+                    raise Problem(400, "Слишком длинный поисковый запрос")
+                return gallery.listing(db, term, page_param(q,"offset",0,MAX_ID), page_param(q,"limit",24,100),
+                                       q.get("project_id",[None])[0], self.job_id(q["job_id"][0]) if "job_id" in q else None)
             if p==["jobs"]:
                 return [svc.job_summary(db,k[0]) for k in db.execute("SELECT id FROM jobs ORDER BY id DESC")]
             if p==["workers"]:
@@ -1029,6 +1274,8 @@ class Handler(BaseHTTPRequestHandler):
                         output=io.StringIO(newline="")
                         writer=csv.writer(output)
                         cols=["external_id","status","worker_id","ts","error","metadata","file"]
+                        if get_job(db, jid)["source_mode"] != "range":
+                            cols.append("source_video_id")
                         writer.writerow(cols)
                         for rec in select_items(db,jid,q,True):
                             # JSON-encode non-numeric values that could be spreadsheet formulas.
@@ -1052,6 +1299,12 @@ class Handler(BaseHTTPRequestHandler):
                     return [dict(ts=r["ts"],**{"metrics":json.loads(r["data"])}) for r in
                             rows(db,"SELECT * FROM worker_metrics WHERE worker_id=? ORDER BY id DESC LIMIT ?",
                                  wid,page_param(q,"limit",60,5000))]
+        elif p == ["servers"] and method == "POST":
+            require("administrator")
+            result = server_fleet.create_local_worker(db, data)
+            if result.get("created"):
+                audit(db,actor,"server.create",worker=result["id"])
+            return result
         elif p==["workers","register"] and method=="POST":
             if role!="agent":
                 raise Problem(403,"Требуется удостоверение узла")
@@ -1086,6 +1339,8 @@ class Handler(BaseHTTPRequestHandler):
             self.dispatch()
         except Problem as exc:
             self.response(exc.code,{"error":str(exc)})
+        except (gallery.GalleryError, server_fleet.FleetError) as exc:
+            self.response(exc.status, {"error": str(exc)})
         except sqlite3.OperationalError:
             self.response(503,{"error":"Хранилище временно недоступно"})
         except (ValueError,OverflowError,TypeError,RecursionError):
@@ -1093,12 +1348,16 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionError,TimeoutError):
             return
 
-    do_GET=do_POST=do_PATCH=handle_api
+    do_GET=do_POST=do_PATCH=do_DELETE=handle_api
 
 
 class Server(ThreadingHTTPServer):
     daemon_threads=True
     request_queue_size=256
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.gallery_key = secrets.token_bytes(32)
 
 
 def main():
@@ -1149,6 +1408,14 @@ def serve(args, svc, tokens):
                     continue
         maintenance=threading.Thread(target=maintain,daemon=True)
         maintenance.start()
+        def load_catalogs():
+            while not running.wait(0.5):
+                try:
+                    svc.prepare_catalog()
+                except sqlite3.OperationalError:
+                    continue
+        catalog_thread = threading.Thread(target=load_catalogs, daemon=True)
+        catalog_thread.start()
         try:
             server.serve_forever()
         except KeyboardInterrupt:
@@ -1156,6 +1423,7 @@ def serve(args, svc, tokens):
         finally:
             running.set()
             maintenance.join(timeout=2)
+            catalog_thread.join(timeout=2)
 
 
 if __name__=="__main__":

@@ -95,17 +95,24 @@ class LifecycleTests(unittest.TestCase):
             if file.name < "004.sql":
                 (old_migrations / file.name).write_bytes(file.read_bytes())
         with patch.object(storage, "MIGRATIONS", old_migrations):
-            old = Coordinator(str(old_path))
+            storage.initialize(old_path)
+        db = storage.connect(old_path)
+        now = time.time()
+        jid = 1
         try:
-            with old.transaction() as db:
-                old.register(db, self.identity, "a")
-                jid = old.create_job(db,{"range":"[0,1]"},"admin")["id"]
-                old.control(db,jid,"start",{},"admin")
-                chunk=old.lease(db,"a")["chunk"]
-                old.worker_op(db,"a","progress",dict(chunk_id=chunk["id"],attempt=chunk["attempt"],
-                                                 external_id=1,status="not_found"))
+            with db:
+                db.execute("""INSERT INTO workers(id,name,version,storage_path,threads,last_heartbeat,registered_at)
+                              VALUES ('a','a','1.0',?,4,?,?)""", (self.tmp.name, now, now))
+                db.execute("""INSERT INTO jobs(id,name,status,range_start,range_end,next_start,chunk_size,threads,
+                              rate_limit,max_retries,request_timeout_seconds,min_free_space_gb,created_at,started_at,updated_at)
+                              VALUES (1,'Legacy','running',0,1,2,2,4,20,4,20,0,?,?,?)""", (now, now, now))
+                db.execute("""INSERT INTO range_chunks(id,job_id,range_start,range_end,next_id,status,leased_by,
+                              lease_expires_at,leased_at,attempt,created_at,updated_at)
+                              VALUES (1,1,0,1,0,'leased','a',?,?,1,?,?)""", (now+60,now,now,now))
+                db.execute("""INSERT INTO items(job_id,external_id,chunk_id,worker_id,status,ts)
+                              VALUES (1,1,1,'a','not_found',?)""", (now,))
         finally:
-            old.close()
+            db.close()
         upgraded = Coordinator(str(old_path))
         self.addCleanup(upgraded.close)
         with upgraded.transaction(False) as db:
@@ -117,7 +124,8 @@ class LifecycleTests(unittest.TestCase):
     def test_worker_transmits_each_state_with_actual_retries_and_terminal_reports(self):
         cfg = {"items":{"0":{"media_statuses":[429,200], "retry_after":0},
                         "1":{"media_statuses":[404]}, "2":{"media_statuses":[403]},
-                        "3":{"download_allowed":False}, "4":{"media_statuses":[500]}}}
+                        "3":{"download_allowed":False}, "4":{"media_statuses":[500]},
+                        "5":{"files_statuses":[500,200], "size":98304}}}
         server=MockServer(("127.0.0.1",0),cfg)
         thread=threading.Thread(target=server.serve_forever,daemon=True)
         thread.start()
@@ -133,4 +141,9 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.history(2),["pending","checking","forbidden"])
         self.assertEqual(self.history(3),["pending","checking","found","skipped"])
         self.assertEqual(self.history(4),["pending","checking","retry_wait","checking","failed"])
+        with self.svc.transaction(False) as db:
+            attempts = db.execute("""SELECT status,ended_at FROM download_attempts
+                                     WHERE job_id=? AND external_id=5 ORDER BY start_seq""", (self.job,)).fetchall()
+            self.assertEqual([entry["status"] for entry in attempts], ["retry_wait", "completed"])
+            self.assertTrue(all(entry["ended_at"] is not None for entry in attempts))
         self.assertEqual(self.call("job_summary",self.job)["processed"],6)

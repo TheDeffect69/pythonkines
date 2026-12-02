@@ -4,36 +4,60 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <title>Пульт координатора</title>
+  <meta name="theme-color" content="#111718">
+  <title>Координатор · Диспетчер загрузок</title>
+  <link rel="icon" href="/ui/mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/ui/style.css">
   <script src="/ui/monitor.js" defer></script>
   <script src="/ui/app.js" defer></script>
 </head>
 <body>
   <header class="mast">
-    <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span> Пульт координатора</div>
-    <div class="session"><span id="connection">Нет подключения</span><button id="session-button">Войти</button></div>
+    <div class="mast-inner">
+      <div class="brand"><img src="/ui/mark.svg" width="34" height="34" alt="">Координатор</div>
+      <nav aria-label="Разделы"><button data-tab="jobs" aria-current="page">Задания</button><button data-tab="workers">Серверы</button><button data-tab="gallery">Галерея</button><button data-tab="audit" id="audit-tab" hidden>Аудит</button></nav>
+      <div class="session"><span id="connection">Гостевой режим</span><button id="session-button">Войти</button></div>
+    </div>
   </header>
   <main>
-    <div class="heading">
-      <div><h1>Обзор системы</h1><p id="updated">Данные координатора</p></div>
-      <button class="primary" id="new-job" disabled>Создать задание</button>
-    </div>
+    <header class="overview">
+      <div class="overview-copy">
+        <div class="endpoint"><span class="terminal-mark" aria-hidden="true">›_</span><span id="endpoint"></span></div>
+        <h1>Диспетчер загрузок</h1>
+        <p class="intro">Распределённая обработка видео</p>
+        <div class="hero-actions">
+          <button class="primary" id="connect-panel"><span aria-hidden="true">↗</span> Подключиться</button>
+          <button class="primary" id="new-job" hidden disabled><span aria-hidden="true">+</span> Создать задание</button>
+          <button id="provider-settings" hidden>Настройки Kinescope</button>
+          <span id="updated" hidden></span>
+        </div>
+      </div>
+      <picture class="drawing"><source media="(max-width:560px)" srcset="/ui/rack.svg#compact"><img src="/ui/rack.svg" alt="Схема стенда. Координатор выдаёт задания агентам, агенты сохраняют файлы." width="540" height="224"></picture>
+    </header>
     <div id="notice" role="status" hidden></div>
     <details id="warnings" hidden><summary id="warning-count">Предупреждения</summary><ul id="warning-list"></ul></details>
     <div class="summary" aria-label="Сводные показатели">
-      <article><h2>Работают</h2><strong id="running">—</strong><small>заданий</small></article>
-      <article><h2>Узлы на связи</h2><strong id="online">—</strong><small id="node-total">серверов</small></article>
-      <article><h2>Обработано</h2><strong id="processed">—</strong><small>идентификаторов</small></article>
-      <article><h2>Загружено</h2><strong id="files">—</strong><small>файлов</small></article>
+      <article><h2><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 11h4l2-7 4 13 2-7h4"/></svg>В работе</h2><div><strong id="running">—</strong><small>заданий</small></div></article>
+      <article><h2><svg aria-hidden="true" viewBox="0 0 20 20"><rect x="3" y="3" width="14" height="6" rx="1"/><rect x="3" y="11" width="14" height="6" rx="1"/><path d="M6 6h2m-2 8h2"/></svg>Узлы на связи</h2><div><strong id="online">—</strong><small id="node-total">серверов</small></div></article>
+      <article><h2><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M7 4H3v12h4m6-12h4v12h-4m-6-5 2 2 4-5"/></svg>Обработано</h2><div><strong id="processed">—</strong><small>ID</small></div></article>
+      <article><h2><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M10 2v11m-4-4 4 4 4-4M3 13v4h14v-4"/></svg>Загружено</h2><div><strong id="files">—</strong><small>файлов</small></div></article>
     </div>
-    <nav aria-label="Разделы"><button data-tab="jobs" aria-current="page">Задания</button><button data-tab="workers">Серверы</button><button data-tab="audit" id="audit-tab" hidden>Аудит</button></nav>
     <section id="jobs-view">
-      <div class="section-head"><h2>Задания</h2><button id="refresh">Обновить</button></div>
-      <div id="jobs-list" class="scroll"></div>
-      <section id="job-detail" hidden>
+      <div class="work-grid">
+        <section class="panel queue">
+          <div class="panel-head"><h2>Очередь заданий <span class="count" id="job-count" hidden></span></h2><button class="icon-button" id="refresh" aria-label="Обновить" title="Обновить"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M16 8a6.3 6.3 0 1 0 0 5m0-10v5h-5"/></svg></button></div>
+          <div id="jobs-list" class="scroll"></div>
+        </section>
+        <aside class="panel nodes">
+          <div class="panel-head"><h2>Рабочие узлы</h2><button class="icon-button" id="all-workers" aria-label="Открыть список серверов" title="Открыть список серверов">↗</button></div>
+          <div id="node-list"></div>
+        </aside>
+      </div>
+      <section id="job-detail" class="panel detail" hidden>
         <div class="section-head"><div><h2 id="job-title"></h2><p id="job-state"></p></div><div class="actions" id="job-actions"></div></div>
-        <dl class="facts" id="job-facts"></dl>
+        <p id="job-failure" class="form-error" role="status" hidden></p>
+        <div class="progress-block"><label for="job-progress">Обработка диапазона</label><span id="job-percent"></span><progress id="job-progress" max="100"></progress></div>
+        <details class="metrics"><summary>Показатели задания</summary><dl class="facts" id="job-facts"></dl></details>
         <div class="section-head"><h3>Материалы</h3><div class="actions"><select id="items-mode" aria-label="Вид записей"><option value="items">Результаты</option><option value="states">Текущие состояния</option></select><input type="search" id="filter-id" placeholder="Поиск по ID" aria-label="Фильтр по ID"><select id="filter-status" aria-label="Фильтр по статусу"><option value="">Все статусы</option></select><button id="export">Скачать CSV</button></div></div>
         <div class="scroll" id="items-list"></div>
         <div class="pager"><button id="prev">Назад</button><span id="page"></span><button id="next">Далее</button></div>
@@ -41,9 +65,10 @@
         <div class="scroll" id="events-list"></div>
       </section>
     </section>
-    <section id="audit-view" hidden><div class="section-head"><h2>Аудит действий</h2><input type="search" id="audit-search" placeholder="Поиск по записям" aria-label="Поиск по записям аудита"></div><div class="scroll" id="audit-list"></div></section>
-    <section id="workers-view" hidden>
-      <div class="section-head"><h2>Рабочие серверы</h2></div>
+    <section id="audit-view" class="panel detail" hidden><div class="section-head"><h2>Аудит действий</h2><input type="search" id="audit-search" placeholder="Поиск по записям" aria-label="Поиск по записям аудита"></div><div class="scroll" id="audit-list"></div></section>
+    <section id="workers-view" class="panel detail" hidden>
+      <div class="section-head"><h2>Рабочие серверы</h2><button id="add-server" class="primary" hidden>Добавить сервер</button></div>
+      <p id="server-feedback" class="hint" role="status" hidden></p>
       <div class="scroll" id="workers-list"></div>
       <section id="worker-detail" hidden>
         <div class="section-head"><h2 id="worker-title"></h2><div id="worker-actions" class="actions"></div></div>
@@ -56,19 +81,32 @@
         <dl class="facts" id="worker-metrics"></dl>
       </section>
     </section>
+    <section id="gallery-view" class="panel detail" hidden>
+      <div class="section-head"><h2>Галерея видео</h2><div class="actions"><label>Проект или задание <select id="gallery-source"><option value="">Все видео</option></select></label><input type="search" id="gallery-search" placeholder="Поиск по названию" aria-label="Поиск по названию видео"><button id="gallery-refresh">Обновить</button></div></div>
+      <p id="gallery-status" class="hint" role="status"></p>
+      <div id="gallery-list" class="gallery-list"></div>
+      <div class="pager" id="gallery-pager" hidden><button id="gallery-prev">Назад</button><span id="gallery-page"></span><button id="gallery-next">Далее</button></div>
+    </section>
   </main>
-  <dialog id="auth-dialog"><form id="auth-form">
-    <h2>Подключение к координатору</h2>
+  <dialog id="auth-dialog" aria-labelledby="auth-title"><form id="auth-form">
+    <h2 id="auth-title">Подключение к координатору</h2>
     <label>Токен доступа<input type="password" name="token" autocomplete="off" spellcheck="false" required></label>
     <p class="hint">Токен действует в этой вкладке до выхода или перезагрузки страницы.</p>
     <p class="form-error" role="alert"></p>
     <div class="actions"><button type="button" data-close>Отмена</button><button class="primary">Подключиться</button></div>
   </form></dialog>
-  <dialog id="job-dialog"><form id="job-form">
-    <h2>Новое задание</h2>
+  <dialog id="job-dialog" aria-labelledby="create-title"><form id="job-form">
+    <h2 id="create-title">Новое задание</h2>
     <label>Название<input name="name" maxlength="120" placeholder="Например, испытание стенда"></label>
-    <label>Диапазон ID<input name="range" placeholder="[0,999]"></label>
-    <p class="hint">[A,B] — обе границы включительно. A — от 0 до A. [A,] — от A без верхней границы. Пустое поле — от 0 без верхней границы.</p>
+    <label>Источник<select name="source_mode"><option value="range">Диапазон стенда</option><option value="kinescope_range">Kinescope · числовой диапазон</option><option value="kinescope_project">Kinescope · весь проект</option></select></label>
+    <div id="project-field" hidden>
+      <button id="load-projects" type="button">Получить список проектов</button>
+      <label id="project-choice-field" hidden>Проект Kinescope<select id="project-choice"></select></label>
+      <span id="project-message" role="status"></span>
+      <label>ID проекта Kinescope<input name="project_id" spellcheck="false" autocomplete="off" disabled></label>
+    </div>
+    <div id="range-field"><label>Диапазон ID<input name="range" placeholder="[0,999]"></label>
+      <p class="hint">[A,B] — обе границы включительно. A — от 0 до A. [A,] — от A без верхней границы. Пустое поле — от 0 без верхней границы.</p></div>
     <div class="form-grid">
       <label>Размер блока<input name="chunk_size" type="number" min="1" value="100" required></label>
       <label>Потоков на узел<input name="threads" type="number" min="1" value="4" required></label>
@@ -88,16 +126,33 @@
     <p class="form-error" role="alert"></p>
     <div class="actions"><button type="button" data-close>Отмена</button><button class="primary">Создать</button></div>
   </form></dialog>
-  <dialog id="settings-dialog"><form id="settings-form">
+  <dialog id="server-dialog" aria-labelledby="server-title"><form id="server-form">
+    <h2 id="server-title">Добавить рабочий сервер</h2>
+    <label>Число потоков<input name="threads" type="number" min="1" max="512" value="4" required></label>
+    <p class="form-error" role="alert"></p>
+    <div class="actions"><button type="button" data-close>Отмена</button><button class="primary">Создать сервер</button></div>
+  </form></dialog>
+  <dialog id="provider-dialog" aria-labelledby="provider-title"><form id="provider-form">
+    <h2 id="provider-title">Настройки Kinescope</h2>
+    <p id="provider-status" class="hint" role="status"></p>
+    <label>API-токен Kinescope<input type="password" name="provider_token" autocomplete="off" spellcheck="false" maxlength="2048" required></label>
+    <p class="form-error" role="alert"></p>
+    <div class="actions"><button type="button" data-close>Отмена</button><button class="primary">Сохранить</button></div>
+  </form></dialog>
+  <dialog id="video-dialog" aria-labelledby="video-title">
+    <h2 id="video-title"></h2><video id="gallery-player" controls preload="metadata" playsinline></video>
+    <p id="player-feedback" class="hint" role="status"></p><div class="actions"><button id="video-download">Скачать файл</button><button data-close>Закрыть</button></div>
+  </dialog>
+  <dialog id="settings-dialog" aria-labelledby="settings-title"><form id="settings-form">
     <h2 id="settings-title"></h2><div id="settings-fields" class="form-grid"></div>
     <p class="form-error" role="alert"></p>
-    <div class="actions"><button type="button" data-close>Отмена</button><button class="primary">Применить</button></div>
+    <div class="actions"><button type="button" class="danger" id="delete-job" hidden>Удалить задание и файлы</button><button type="button" data-close>Отмена</button><button class="primary">Применить</button></div>
   </form></dialog>
-  <dialog id="history-dialog"><h2 id="history-title"></h2>
+  <dialog id="history-dialog" aria-labelledby="history-title"><h2 id="history-title"></h2>
     <div id="history-list" class="scroll"></div>
     <div class="pager"><button id="history-prev">Назад</button><button id="history-next">Далее</button><button data-close>Закрыть</button></div>
   </dialog>
-  <dialog id="confirm-dialog"><form id="confirm-form">
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title"><form id="confirm-form">
     <h2 id="confirm-title"></h2><p id="confirm-text"></p><p class="form-error" role="alert"></p>
     <div class="actions"><button type="button" data-close>Отмена</button><button class="danger">Подтвердить</button></div>
   </form></dialog>

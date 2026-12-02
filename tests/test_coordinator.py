@@ -69,6 +69,25 @@ class StateTests(unittest.TestCase):
             self.op(w,c,"complete")
         self.assertEqual(self.call("job_summary",jid)["status"],"completed")
 
+    def test_retry_stopped_job_leases_only_failed_ids(self):
+        jid = self.job(range="[0,5]", chunk_size=3)
+        chunk = self.lease("a")
+        self.op("a", chunk, "progress", external_id=1, status="failed")
+        self.lease("b")
+        self.call("control", jid, "stop", {}, "operator")
+        self.call("control", jid, "retry", {}, "operator")
+        retry = self.lease("a")
+        self.assertEqual((retry["next_id"], retry["skip_ids"]), (1, [2]))
+        self.assertIsNone(self.lease("b"))
+        self.svc.close()
+        self.svc = Coordinator(self.path)
+        self.assertEqual(self.lease("a"), retry)
+        self.op("a", retry, "progress", external_id=1, status="not_found")
+        self.op("a", retry, "complete")
+        summary = self.call("job_summary", jid)
+        self.assertEqual((summary["status"], summary["processed"], summary["errors"]), ("stopped", 1, 0))
+        self.assertIsNone(self.lease("a"))
+
     def test_fifo_writer_rollback_and_concurrent_wal_reader(self):
         order = []
         def writer(index):
