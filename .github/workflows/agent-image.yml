@@ -4,15 +4,6 @@ on:
   push:
     branches:
       - Ver6
-    paths:
-      - Dockerfile.agent
-      - agent.py
-      - stream_download.py
-      - provider_settings.py
-      - server_fleet.py
-      - storage.py
-      - migrations/**
-      - .github/workflows/agent-image.yml
   workflow_dispatch:
 
 permissions:
