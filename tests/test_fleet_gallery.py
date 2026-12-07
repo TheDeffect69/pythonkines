@@ -1,4 +1,4 @@
-"""HTTP integration of the persistent demo supervisor, a new worker and media playback."""
+"""HTTP integration of the persistent demo supervisor and media playback."""
 import base64
 from contextlib import contextmanager
 import http.client
@@ -11,7 +11,6 @@ import tempfile
 import threading
 import time
 import unittest
-import uuid
 from unittest.mock import patch
 
 import demo
@@ -117,26 +116,14 @@ class FleetGalleryTest(unittest.TestCase):
         self.assertGreater(int(ticket["max-age"]),0)
         return url, {"Cookie":"lab_play="+ticket.value}
 
-    def test_dynamic_worker_and_gallery_playback_survive_restart(self):
-        request = {"threads":2, "request_id":str(uuid.uuid4())}
+    def test_initial_worker_and_gallery_playback_survive_restart(self):
+        worker = "worker-2"
         with patch.dict("os.environ", {"LAB_KINESCOPE_TOKEN":""}), self.running():
             missing = self.api("/api/jobs","operator",{"source_mode":"kinescope_project","project_id":"offline"})
             missing_path = f"/api/jobs/{missing['id']}"
             self.api(missing_path+"/start","operator",{})
             self.wait_for(lambda:self.api(missing_path)["status"]=="failed")
             self.assertEqual(self.api(missing_path)["catalog_error"],"missing_kinescope_token")
-            self.assertEqual(self.raw("/api/servers","viewer",request)[0],403)
-            self.assertEqual(self.raw("/api/servers","operator",request)[0],403)
-            self.assertEqual(self.raw("/api/servers",None,request)[0],401)
-            worker = self.api("/api/servers","admin",request)["id"]
-            self.assertEqual(worker, "worker-4")
-            self.assertEqual(self.api("/api/servers","admin",request)["id"],worker)
-            self.assertEqual(self.raw("/api/servers","admin",{**request,"threads":3})[0],409)
-            def registered():
-                return next((w for w in self.api("/api/workers") if w["id"]==worker
-                             and w["online"] and w["threads"]==2),None)
-            self.wait_for(registered)
-            self.assertEqual(len(self.api("/api/workers")),4)
             job = self.api("/api/jobs","operator",{"range":"[2,4]","chunk_size":2,"worker_ids":[worker]})
             path = f"/api/jobs/{job['id']}"
             self.api(path+"/start","operator",{})
@@ -182,9 +169,7 @@ class FleetGalleryTest(unittest.TestCase):
                 moved.rename(stored)
 
         with patch.dict("os.environ", {"LAB_KINESCOPE_TOKEN":""}), self.running():
-            self.assertEqual(self.api("/api/servers","admin",request)["id"],worker)
-            self.wait_for(lambda:self.api("/api/servers","admin",request)["status"]=="online")
-            self.assertEqual(len(self.api("/api/workers")),4)
+            self.assertEqual(len(self.api("/api/workers")),3)
             self.assertEqual(self.api("/api/gallery?q=blue")["items"], [selected])
             self.assertEqual(self.raw(url,headers=cookie)[0],401)
             restored_url, new_cookie = self.cookie(fid)

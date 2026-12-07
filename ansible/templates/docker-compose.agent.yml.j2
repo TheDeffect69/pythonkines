@@ -1,0 +1,25 @@
+name: video-lab-agent
+
+services:
+  agent:
+    image: "{{ agent_image }}"
+    command:
+      - --coordinator
+      - "{{ coordinator_url }}"
+      - --source
+      - kinescope-public
+      - --id
+      - "{{ worker_id }}"
+      - --threads
+      - "{{ worker_threads }}"
+      - --storage
+      - /data
+    environment:
+      LAB_WORKER_TOKEN_FILE: /config/worker.token
+      LAB_COORDINATOR_CA_FILE: /config/coordinator.crt
+    volumes:
+      - /var/lib/video-lab-agent:/data
+      - /opt/video-lab-agent/config:/config:ro
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true

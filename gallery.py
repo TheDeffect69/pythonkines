@@ -26,7 +26,9 @@ SOURCE = """ FROM files f JOIN downloads d ON f.download_id=d.id
              LEFT JOIN media_metadata m ON m.item_id=i.id
              LEFT JOIN job_videos v ON v.job_id=i.job_id AND v.slot=i.external_id
              WHERE d.status='completed' AND i.status='completed' """
-FIELDS = f"f.id,{TITLE} AS title,f.size,d.worker_id,i.job_id,f.storage_path,coalesce(f.reported_root,w.storage_path) AS reported_root"
+FIELDS = (f"f.id,{TITLE} AS title,f.size,d.worker_id,i.job_id,CAST(i.external_id AS TEXT) AS external_id,"
+          "f.storage_path,f.central,coalesce(f.reported_root,w.storage_path) AS reported_root,"
+          "json_extract(m.data,'$.duration_ms') AS duration_ms,json_extract(m.data,'$.height') AS height")
 LIFETIME = 900
 
 
@@ -43,7 +45,8 @@ def configured_root(worker_id, reported_root=None):
 def local_file(record):
     """Translate an agent path into a coordinator-controlled storage mount."""
     from pathlib import PurePosixPath, PureWindowsPath
-    trusted = configured_root(record["worker_id"],record["reported_root"])
+    trusted = (Path(record["reported_root"]) if "central" in record.keys() and record["central"]
+               else configured_root(record["worker_id"],record["reported_root"]))
     if trusted is None:
         return None
     try:
@@ -78,7 +81,7 @@ def listing(db, query, offset, limit, project_id=None, job_id=None):
     items = []
     for record in db.execute("SELECT " + FIELDS + where + " ORDER BY f.id DESC LIMIT ? OFFSET ?",
                              (*params, limit, offset)):
-        entry = {key: record[key] for key in ("id", "title", "size", "worker_id", "job_id")}
+        entry = {key: record[key] for key in ("id", "title", "size", "worker_id", "job_id", "external_id", "duration_ms", "height")}
         entry["available"] = local_file(record) is not None
         items.append(entry)
     jobs = [dict(r) for r in db.execute("SELECT j.id,j.name,j.project_id FROM jobs j WHERE j.id IN (SELECT DISTINCT i.job_id" + SOURCE + ") ORDER BY j.id DESC")]

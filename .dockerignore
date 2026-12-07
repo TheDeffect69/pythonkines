@@ -1,0 +1,15 @@
+.git
+.gitignore
+.lab
+.secrets
+.venv
+__pycache__
+*.py[cod]
+*.sqlite*
+downloads
+runtime
+tests
+fixtures
+docs
+ЛАБОРАТОРНАЯ_РАБОТА_1.docx
+requirements-windows.txt

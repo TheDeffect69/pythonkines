@@ -15,7 +15,7 @@
   <header class="mast">
     <div class="mast-inner">
       <div class="brand"><img src="/ui/mark.svg" width="34" height="34" alt="">Координатор</div>
-      <nav aria-label="Разделы"><button data-tab="jobs" aria-current="page">Задания</button><button data-tab="workers">Серверы</button><button data-tab="gallery">Галерея</button><button data-tab="audit" id="audit-tab" hidden>Аудит</button></nav>
+      <nav aria-label="Разделы"><button data-tab="jobs" aria-current="page">Задания</button><button data-tab="workers">Серверы</button><button data-tab="feed">Лента</button><button data-tab="gallery">Галерея</button><button data-tab="audit" id="audit-tab" hidden>Аудит</button></nav>
       <div class="session"><span id="connection">Гостевой режим</span><button id="session-button">Войти</button></div>
     </div>
   </header>
@@ -28,7 +28,6 @@
         <div class="hero-actions">
           <button class="primary" id="connect-panel"><span aria-hidden="true">↗</span> Подключиться</button>
           <button class="primary" id="new-job" hidden disabled><span aria-hidden="true">+</span> Создать задание</button>
-          <button id="provider-settings" hidden>Настройки Kinescope</button>
           <span id="updated" hidden></span>
         </div>
       </div>
@@ -56,7 +55,8 @@
       <section id="job-detail" class="panel detail" hidden>
         <div class="section-head"><div><h2 id="job-title"></h2><p id="job-state"></p></div><div class="actions" id="job-actions"></div></div>
         <p id="job-failure" class="form-error" role="status" hidden></p>
-        <div class="progress-block"><label for="job-progress">Обработка диапазона</label><span id="job-percent"></span><progress id="job-progress" max="100"></progress></div>
+        <p id="job-stream-stage" class="hint" role="status" hidden></p>
+        <div class="progress-block"><label id="job-progress-label" for="job-progress">Обработка диапазона</label><span id="job-percent"></span><progress id="job-progress" max="100"></progress></div>
         <details class="metrics"><summary>Показатели задания</summary><dl class="facts" id="job-facts"></dl></details>
         <div class="section-head"><h3>Материалы</h3><div class="actions"><select id="items-mode" aria-label="Вид записей"><option value="items">Результаты</option><option value="states">Текущие состояния</option></select><input type="search" id="filter-id" placeholder="Поиск по ID" aria-label="Фильтр по ID"><select id="filter-status" aria-label="Фильтр по статусу"><option value="">Все статусы</option></select><button id="export">Скачать CSV</button></div></div>
         <div class="scroll" id="items-list"></div>
@@ -65,9 +65,11 @@
         <div class="scroll" id="events-list"></div>
       </section>
     </section>
-    <section id="audit-view" class="panel detail" hidden><div class="section-head"><h2>Аудит действий</h2><input type="search" id="audit-search" placeholder="Поиск по записям" aria-label="Поиск по записям аудита"></div><div class="scroll" id="audit-list"></div></section>
+    <section id="audit-view" class="panel detail" hidden><div class="section-head"><h2>Аудит действий</h2><input type="search" id="audit-search" placeholder="Поиск по записям" aria-label="Поиск по записям аудита"></div><div class="scroll" id="audit-list"></div>
+      <div class="pager"><button id="audit-prev">Назад</button><span id="audit-page"></span><button id="audit-next">Далее</button>
+      <label>На странице <select id="audit-size"><option>25</option><option selected>50</option><option>100</option></select></label></div></section>
     <section id="workers-view" class="panel detail" hidden>
-      <div class="section-head"><h2>Рабочие серверы</h2><button id="add-server" class="primary" hidden>Добавить сервер</button></div>
+      <div class="section-head"><h2>Рабочие серверы</h2><button id="add-server" class="primary" hidden>Добавить сервер</button><button id="preview-server-form" hidden>Посмотреть SSH-форму</button></div>
       <p id="server-feedback" class="hint" role="status" hidden></p>
       <div class="scroll" id="workers-list"></div>
       <section id="worker-detail" hidden>
@@ -79,7 +81,18 @@
         </section>
         <h3>Последние метрики</h3>
         <dl class="facts" id="worker-metrics"></dl>
+        <label>История измерений <select id="metric-window"><option value="900">15 минут</option><option value="3600">1 час</option></select></label>
+        <div id="worker-charts" class="metric-charts"></div>
       </section>
+    </section>
+    <section id="feed-view" class="panel detail" hidden>
+      <div class="section-head"><h2>Лента найденных видео</h2><div class="actions">
+        <label>Задание <select id="feed-job"><option value="">Все задания</option></select></label>
+        <input type="search" id="feed-search" placeholder="Поиск по ID или названию" aria-label="Поиск найденных видео">
+        <button id="feed-download" class="primary" disabled>Создать задание на скачивание</button>
+      </div></div>
+      <p id="feed-status" class="hint" role="status"></p><div id="feed-list" class="scroll"></div>
+      <div class="pager"><button id="feed-prev">Назад</button><span id="feed-count"></span><button id="feed-next">Далее</button></div>
     </section>
     <section id="gallery-view" class="panel detail" hidden>
       <div class="section-head"><h2>Галерея видео</h2><div class="actions"><label>Проект или задание <select id="gallery-source"><option value="">Все видео</option></select></label><input type="search" id="gallery-search" placeholder="Поиск по названию" aria-label="Поиск по названию видео"><button id="gallery-refresh">Обновить</button></div></div>
@@ -97,16 +110,14 @@
   </form></dialog>
   <dialog id="job-dialog" aria-labelledby="create-title"><form id="job-form">
     <h2 id="create-title">Новое задание</h2>
+    <label>Тип задания<select name="job_type"><option value="scan">Парсинг</option><option value="download">Скачивание</option></select></label>
+    <fieldset id="scan-fields" class="job-mode-fields">
     <label>Название<input name="name" maxlength="120" placeholder="Например, испытание стенда"></label>
-    <label>Источник<select name="source_mode"><option value="range">Диапазон стенда</option><option value="kinescope_range">Kinescope · числовой диапазон</option><option value="kinescope_project">Kinescope · весь проект</option></select></label>
-    <div id="project-field" hidden>
-      <button id="load-projects" type="button">Получить список проектов</button>
-      <label id="project-choice-field" hidden>Проект Kinescope<select id="project-choice"></select></label>
-      <span id="project-message" role="status"></span>
-      <label>ID проекта Kinescope<input name="project_id" spellcheck="false" autocomplete="off" disabled></label>
+    <div id="range-field">
+      <label>Начальный ID видео<input name="range_start" inputmode="numeric" pattern="[0-9]{1,19}" maxlength="19" required></label>
+      <label>Конечный ID видео<input name="range_end" inputmode="numeric" pattern="[0-9]{1,19}" maxlength="19" required></label>
+      <p id="range-summary" class="hint" aria-live="polite"></p>
     </div>
-    <div id="range-field"><label>Диапазон ID<input name="range" placeholder="[0,999]"></label>
-      <p class="hint">[A,B] — обе границы включительно. A — от 0 до A. [A,] — от A без верхней границы. Пустое поле — от 0 без верхней границы.</p></div>
     <div class="form-grid">
       <label>Размер блока<input name="chunk_size" type="number" min="1" value="100" required></label>
       <label>Потоков на узел<input name="threads" type="number" min="1" value="4" required></label>
@@ -123,21 +134,36 @@
       <label>Отсутствующих ID подряд<input name="stop_on_consecutive_missing" type="number" min="1" placeholder="Отключено"></label>
     </div></details>
     <label>Рабочие серверы<select name="worker_ids" multiple aria-describedby="workers-help"></select></label><p class="hint" id="workers-help">Без выбора используются все доступные серверы.</p>
+    </fieldset>
+    <fieldset id="download-fields" class="job-mode-fields" hidden disabled>
+      <label>Видео для скачивания<select name="download_scope"><option value="all">Все найденные видео</option><option value="selected">Конкретные видео</option></select></label>
+      <fieldset id="download-item-fields" class="job-mode-fields" hidden disabled>
+        <label>Поиск по ID или названию<input name="download_query" type="search" maxlength="256"></label>
+        <label><span id="download-item-label">Добавить видео</span><select name="download_item" aria-labelledby="download-item-label"></select></label>
+        <ul id="job-selected-videos" class="job-selected-videos" aria-label="Выбранные видео" hidden></ul>
+      </fieldset>
+      <p id="download-choices-status" class="hint" role="status"></p>
+      <label>Сервер для скачивания<select name="download_worker"><option value="">Все доступные серверы</option></select></label>
+    </fieldset>
     <p class="form-error" role="alert"></p>
-    <div class="actions"><button type="button" data-close>Отмена</button><button class="primary">Создать</button></div>
+    <div class="actions"><button type="button" data-close>Отмена</button><button id="job-submit" class="primary">Начать парсинг</button></div>
   </form></dialog>
   <dialog id="server-dialog" aria-labelledby="server-title"><form id="server-form">
     <h2 id="server-title">Добавить рабочий сервер</h2>
+    <div id="remote-server-fields" class="form-grid" hidden>
+      <label>Название<input name="server_name" maxlength="120" placeholder="Агент 1"></label>
+      <label>IP или DNS<input name="host" maxlength="253" placeholder="192.0.2.20"></label>
+      <label>SSH-порт<input name="port" type="number" min="1" max="65535" value="22"></label>
+      <label>SSH-пользователь<input name="user" maxlength="64" placeholder="ubuntu"></label>
+      <label>Способ входа<select name="auth_type"><option value="password">Пароль</option><option value="key">SSH-ключ</option></select></label>
+      <label id="server-password-field">Пароль<input name="password" type="password" autocomplete="off"></label>
+      <label id="server-key-field" hidden>Приватный SSH-ключ<textarea name="private_key" rows="6" autocomplete="off" spellcheck="false"></textarea></label>
+      <label>Пароль sudo (если отличается)<input name="sudo_password" type="password" autocomplete="off"></label>
+    </div>
     <label>Число потоков<input name="threads" type="number" min="1" max="512" value="4" required></label>
+    <p id="remote-server-help" class="hint" hidden>Пароль или ключ используются только во время Ansible-установки и не сохраняются. Агент загружается из готового Docker-образа, поэтому сборка на сервере не выполняется.</p>
     <p class="form-error" role="alert"></p>
-    <div class="actions"><button type="button" data-close>Отмена</button><button class="primary">Создать сервер</button></div>
-  </form></dialog>
-  <dialog id="provider-dialog" aria-labelledby="provider-title"><form id="provider-form">
-    <h2 id="provider-title">Настройки Kinescope</h2>
-    <p id="provider-status" class="hint" role="status"></p>
-    <label>API-токен Kinescope<input type="password" name="provider_token" autocomplete="off" spellcheck="false" maxlength="2048" required></label>
-    <p class="form-error" role="alert"></p>
-    <div class="actions"><button type="button" data-close>Отмена</button><button class="primary">Сохранить</button></div>
+    <div class="actions"><button type="button" data-close>Отмена</button><button id="server-submit" class="primary">Создать сервер</button></div>
   </form></dialog>
   <dialog id="video-dialog" aria-labelledby="video-title">
     <h2 id="video-title"></h2><video id="gallery-player" controls preload="metadata" playsinline></video>

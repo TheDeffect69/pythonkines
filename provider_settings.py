@@ -1,8 +1,26 @@
-"""Kinescope credentials shared by the coordinator and local demo workers."""
+"""Kinescope configuration shared by the coordinator and workers."""
 import os
 import re
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+
+PUBLIC_PAGE_REDIRECT_CODES = {301, 302, 303, 307, 308}
+PUBLIC_PAGE_REDIRECT_LIMIT = 5
+
+
+def public_page_url(value):
+    if (not isinstance(value, str) or not re.fullmatch(r"[!-~]{1,2048}", value)
+            or "\\" in value):
+        return None
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return None
+    if url.scheme != "https" or url.netloc.lower() not in {"kinescope.io", "kinescope.io:443"}:
+        return None
+    return urlunsplit(("https", "kinescope.io", url.path or "/", url.query, ""))
 
 
 def token_file(state):

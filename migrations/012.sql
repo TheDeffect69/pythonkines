@@ -1,0 +1,1 @@
+ALTER TABLE workers ADD COLUMN stream_download INTEGER NOT NULL DEFAULT 0;

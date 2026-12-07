@@ -23,9 +23,12 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import lifecycle
+import hashlib
+import tempfile
 import provider_settings
 import gallery
 import job_deletion
+import remote_deploy
 import server_fleet
 from storage import connect, initialize
 
@@ -101,6 +104,8 @@ JOB_FIELDS = {"name", "range", "source_mode", "project_id", "threads", "rate_lim
               "request_timeout_seconds", "min_free_space_gb", "max_items", "max_seconds",
               "stop_on_consecutive_missing"}
 FINAL_STATES = {"completed", "forbidden", "failed", "skipped", "not_found"}
+CATALOG_MODES = {"kinescope_range", "kinescope_project"}
+PUBLIC_MODES = {"kinescope_scan", "kinescope_download"}
 ROLES = {"viewer": 1, "operator": 2, "administrator": 3}
 WORKER_RATES = ("worker_rps", "check_rps", "download_rps")
 WORKER_SETTINGS = {*WORKER_RATES, "threads", "min_free_space_gb"}
@@ -258,6 +263,8 @@ class Coordinator:
     def __init__(self, path, lease_seconds=30, heartbeat_seconds=10):
         self.path = path
         self.provider_file = provider_settings.token_file(Path(path).resolve().parent)
+        self.central_root = Path(path).resolve().parent / "media"
+        self.kinescope_only = os.getenv("LAB_KINESCOPE_ONLY") == "1"
         self.lease_seconds = lease_seconds
         self.heartbeat_seconds = heartbeat_seconds
         self.writer_queue = WriterQueue()
@@ -327,14 +334,18 @@ class Coordinator:
                       status_before_retry=NULL WHERE job_id=? AND status_before_retry IS NOT NULL""", (jid,))
         event(db,reason,status,job=jid)
 
-    def create_job(self, db, data, actor):
+    def create_job(self, db, data, actor, *, from_feed=False):
         check_fields(data, JOB_FIELDS)
         start,end = parse_range(data.get("range",""))
         mode = data.get("source_mode", "range")
         project = data.get("project_id")
-        if mode not in ("range", "kinescope_range", "kinescope_project"):
+        if mode not in CATALOG_MODES | PUBLIC_MODES | {"range"} or mode == "kinescope_download" and not from_feed:
             raise Problem(400, "Неизвестный режим источника")
-        if mode != "range":
+        if self.kinescope_only and mode == "range":
+            raise Problem(400, "Production-режим работает только с проектами Kinescope")
+        if mode in PUBLIC_MODES and end is None:
+            raise Problem(400, "Укажите начальный и конечный ID видео")
+        if mode in CATALOG_MODES:
             if not isinstance(project, str) or not re.fullmatch(r"[a-zA-Z0-9-]{1,80}", project):
                 raise Problem(400, "Укажите ID проекта Kinescope")
             if hmac.compare_digest(project, provider_settings.current_token(self.provider_file)):
@@ -353,8 +364,12 @@ class Coordinator:
         chosen = {identifier(w) for w in chosen}
         for wid in chosen:
             get_worker(db,wid)
-        record = dict(id=next_id(db,"jobs"),name=name,status="created",source_mode=mode,project_id=project,job_storage=1,range_start=start,range_end=end,next_start=start,
-                      restricted_workers=int(bool(chosen)),created_at=time.time(),updated_at=time.time(),**config)
+        now = time.time()
+        record = dict(id=next_id(db,"jobs"),name=name,status="running" if from_feed else "created",
+                      source_mode=mode,project_id=project,job_storage=1,range_start=start,range_end=end,next_start=start,
+                      restricted_workers=int(bool(chosen)),created_at=now,updated_at=now,**config)
+        if from_feed:
+            record["started_at"] = now
         cur = db.execute(f"INSERT INTO jobs({','.join(record)}) VALUES({','.join('?' for _ in record)})",
                          list(record.values()))
         jid = cur.lastrowid
@@ -370,7 +385,77 @@ class Coordinator:
                            (*settings.values(), jid, wid))
         audit(db,actor,"create",job=jid)
         event(db,"create","created",job=jid)
+        if from_feed:
+            event(db,"start","validating",job=jid)
+            event(db,"start","running",job=jid)
+            audit(db,actor,"start",job=jid)
+            return {"id":jid}
         return self.job_summary(db,jid)
+
+    def queue_downloads(self, db, data, actor):
+        check_fields(data, {"items", "retry", "all", "worker_ids"})
+        take_all = data.get("all", False)
+        retry = data.get("retry", False)
+        if type(take_all) is not bool or type(retry) is not bool or (take_all and ("items" in data or retry)):
+            raise Problem(400,"Некорректный выбор видео")
+        worker_ids = data.get("worker_ids", [])
+        if not isinstance(worker_ids,list) or len(worker_ids)>1000:
+            raise Problem(400,"Некорректный список узлов")
+        worker_ids = sorted({identifier(wid) for wid in worker_ids})
+        for wid in worker_ids:
+            worker = get_worker(db,wid)
+            if not worker["enabled"] or not worker["stream_download"]:
+                raise Problem(409,f"Сервер {wid} не поддерживает потоковое скачивание или отключён")
+        findings = """SELECT i.job_id,i.external_id FROM items i JOIN media_metadata m ON m.item_id=i.id
+                      JOIN jobs j ON j.id=i.job_id WHERE i.status='found'
+                      AND j.source_mode='kinescope_scan' AND j.status!='deleting'"""
+        if take_all:
+            selection = [tuple(finding) for finding in db.execute(findings + """
+                AND NOT EXISTS (SELECT 1 FROM scan_downloads d
+                    WHERE d.scan_job_id=i.job_id AND d.external_id=i.external_id)
+                ORDER BY i.id""")]
+        else:
+            items = data.get("items")
+            if not isinstance(items,list) or not 1<=len(items)<=100:
+                raise Problem(400,"Выберите от 1 до 100 видео")
+            selection = []
+            for item in items:
+                if not isinstance(item,dict) or set(item)!={"job_id","external_id"}:
+                    raise Problem(400,"Некорректная запись ленты")
+                jid=integer(item["job_id"],"job_id",1)
+                raw_id=item["external_id"]
+                if not isinstance(raw_id,str) or not re.fullmatch(r"[0-9]{1,19}",raw_id):
+                    raise Problem(400,"Некорректный ID видео")
+                eid=integer(int(raw_id),"external_id")
+                if not row(db,findings+" AND i.job_id=? AND i.external_id=?",jid,eid):
+                    raise Problem(409,f"Видео {eid} больше нет в ленте задания №{jid}")
+                selection.append((jid,eid))
+        queued = []
+        for jid,eid in dict.fromkeys(selection):
+            existing=row(db,"SELECT download_job_id FROM scan_downloads WHERE scan_job_id=? AND external_id=?",jid,eid)
+            if existing:
+                child = existing["download_job_id"]
+                if "worker_ids" in data:
+                    assigned = [r[0] for r in db.execute(
+                        "SELECT worker_id FROM job_workers WHERE job_id=? ORDER BY worker_id", (child,))]
+                    if assigned != worker_ids:
+                        raise Problem(409,f"Видео {eid} уже назначено на скачивание с другими серверами")
+                if retry:
+                    previous = get_job(db, child)
+                    if previous["status"] in ("completed", "stopped", "failed"):
+                        result = row(db,"SELECT status FROM items WHERE job_id=?",child)
+                        if result and result["status"] in ("failed","skipped"):
+                            self.control(db,child,"retry",{},actor)
+                        elif not result and previous["status"]=="stopped":
+                            self.control(db,child,"resume",{},actor)
+                queued.append(child)
+                continue
+            child=self.create_job(db,{"name":f"Скачать видео {eid}","source_mode":"kinescope_download",
+                "range":{"from":eid,"to":eid},"worker_ids":worker_ids},actor,from_feed=True)["id"]
+            db.execute("INSERT INTO scan_downloads VALUES(?,?,?)",(jid,eid,child))
+            audit(db,actor,"download.queue",job=child)
+            queued.append(child)
+        return {"job_ids":list(dict.fromkeys(queued))}
 
     def job_summary(self,db,jid):
         job=get_job(db,jid)
@@ -381,6 +466,15 @@ class Coordinator:
                      LEFT JOIN media_metadata m ON m.item_id=i.id LEFT JOIN downloads d ON d.item_id=i.id
                      LEFT JOIN files f ON f.download_id=d.id WHERE i.job_id=?""",jid)
         job.update(stats)
+        if job["source_mode"]=="kinescope_scan":
+            job["linked_downloads"]=db.execute(
+                "SELECT count(*) FROM scan_downloads WHERE scan_job_id=?",(jid,)).fetchone()[0]
+        elif job["source_mode"]=="kinescope_download":
+            job["waiting_for_stream_worker"] = job["status"] == "running" and not row(db, """SELECT 1 FROM workers w
+                WHERE w.enabled=1 AND w.stream_download=1 AND w.last_heartbeat>=?
+                AND NOT EXISTS(SELECT 1 FROM managed_servers s WHERE s.id=w.id AND s.retired_at IS NOT NULL)
+                AND (?=0 OR EXISTS(SELECT 1 FROM job_workers m WHERE m.job_id=? AND m.worker_id=w.id))
+                LIMIT 1""",time.time()-2*self.heartbeat_seconds,job["restricted_workers"],jid)
         observed = job["updated_at"] if job["status"] in ("paused","completed","stopped","failed") else time.time()
         elapsed = observed - job["started_at"] if job["started_at"] is not None else 0
         job["speed"] = job["processed"] / elapsed if elapsed > 0 else 0
@@ -444,7 +538,9 @@ class Coordinator:
             if job["retry_return_state"]:
                 raise Problem(409,"Продолжите приостановленный повтор")
             pending = db.execute("""INSERT INTO retry_items(chunk_id,external_id)
-                                    SELECT chunk_id,external_id FROM items WHERE job_id=? AND status='failed'""", (jid,))
+                                    SELECT chunk_id,external_id FROM items WHERE job_id=?
+                                    AND (status='failed' OR (?='kinescope_download' AND status='skipped'))""",
+                                 (jid,job["source_mode"]))
             if not pending.rowcount:
                 raise Problem(409,"Нет ошибочных элементов")
             db.execute("""UPDATE range_chunks SET status_before_retry=status,status='queued',updated_at=?
@@ -456,6 +552,8 @@ class Coordinator:
         else:
             allowed={"start":({"created"},"running"),"resume":({"paused"},"running"),
                      "pause":({"running"},"pausing"),"stop":({"running","paused","pausing","created","validating"},"stopped")}
+            if job["source_mode"] in PUBLIC_MODES:
+                allowed["resume"]=({"paused","stopped"},"running")
             if op not in allowed:
                 raise Problem(404,"Операция не найдена")
             states,status=allowed[op]
@@ -478,7 +576,7 @@ class Coordinator:
                     self.finish(db, jid, "failed", "invalid_saved_configuration")
                     audit(db, actor, op, job=jid)
                     return self.job_summary(db, jid)
-                if job["source_mode"] != "range":
+                if job["source_mode"] in CATALOG_MODES:
                     # The catalog thread performs network I/O outside the database writer.
                     audit(db, actor, op, job=jid)
                     return self.job_summary(db, jid)
@@ -487,6 +585,9 @@ class Coordinator:
                 event(db, "stop", "stopping", job=jid)
                 self.finish(db,jid,status,op)
             else:
+                if op=="resume" and job["status"]=="stopped":
+                    db.execute("""UPDATE range_chunks SET status='queued',updated_at=? WHERE job_id=?
+                               AND status='cancelled' AND next_id<=range_end""",(time.time(),jid))
                 db.execute("UPDATE jobs SET status=?,started_at=coalesce(started_at,?),updated_at=? WHERE id=?",
                            (status,time.time(),time.time(),jid))
                 event(db,op,status,job=jid)
@@ -499,7 +600,7 @@ class Coordinator:
         from agent import Kinescope, SourceError
         from kinescope_index import fetch_catalog
         with self.transaction(False) as db:
-            job = row(db, """SELECT * FROM jobs WHERE status='validating' AND source_mode!='range'
+            job = row(db, """SELECT * FROM jobs WHERE status='validating' AND source_mode IN ('kinescope_range','kinescope_project')
                              ORDER BY id LIMIT 1""")
         if not job:
             return
@@ -570,6 +671,9 @@ class Coordinator:
                  storage_path=excluded.storage_path,threads=excluded.threads,last_heartbeat=excluded.last_heartbeat""",
                    (wid,name,version,path,threads,time.time(),time.time()))
         db.execute("UPDATE workers SET workspace_kinescope=? WHERE id=?", (data.get("workspace_kinescope") is True, wid))
+        db.execute("UPDATE workers SET public_scan=? WHERE id=?", (data.get("public_scan") is True, wid))
+        db.execute("UPDATE workers SET stream_download=? WHERE id=?", (data.get("stream_download") is True, wid))
+        remote_deploy.record_presence(db,wid,time.time())
         # A fresh process cannot resume the old process's transition sequence. Fence it
         # and issue a new generation; confirmed results are excluded from the new lease.
         db.execute("""UPDATE range_chunks SET status='queued',leased_by=NULL,lease_expires_at=NULL,
@@ -624,9 +728,19 @@ class Coordinator:
         previous=row(db,"SELECT * FROM range_chunks WHERE leased_by=? AND status='leased'",wid)
         if previous:
             return self.lease_payload(db,previous,get_job(db,previous["job_id"]),w)
-        for job in rows(db,"""SELECT * FROM jobs WHERE status='running' AND (source_mode='range' OR ?=1) AND (restricted_workers=0 OR
+        for job in rows(db,"""SELECT * FROM jobs WHERE status='running'
+                    AND (source_mode='range'
+                        OR (source_mode IN ('kinescope_range','kinescope_project') AND ?=1)
+                        OR (source_mode='kinescope_scan' AND ?=1)
+                        OR (source_mode='kinescope_download' AND ?=1))
+                    AND (restricted_workers=0 OR
                     EXISTS(SELECT 1 FROM job_workers WHERE job_id=jobs.id AND worker_id=?))
-                    ORDER BY last_dispatched_at,id""",w["workspace_kinescope"],wid):
+                    AND (source_mode<>'kinescope_scan' OR (
+                        NOT EXISTS(SELECT 1 FROM range_chunks rc WHERE rc.job_id=jobs.id AND rc.status='leased')
+                        AND NOT EXISTS(SELECT 1 FROM draining_workers dw WHERE dw.job_id=jobs.id
+                                       AND dw.worker_id IN (SELECT id FROM workers WHERE last_heartbeat>=?))))
+                    ORDER BY last_dispatched_at,id""",w["workspace_kinescope"],w["public_scan"],w["stream_download"],wid,
+                    time.time()-2*self.heartbeat_seconds):
             local=self.assignment_settings(db, job, w)
             free=w["metrics"].get("free_space_gb",0)
             if type(free) not in (float,int) or free<local["min_free_space_gb"] or self.overloaded(w):
@@ -643,7 +757,8 @@ class Coordinator:
                     self.finish_if_done(db,job)
                     continue
                 lo=job["next_start"]
-                hi=min(lo+self.scheduled_size(db, job, w, local["threads"])-1,end)
+                chunk_size = min(100,job["chunk_size"]) if job["source_mode"] == "kinescope_scan" else self.scheduled_size(db,job,w,local["threads"])
+                hi=min(lo+chunk_size-1,end)
                 cur=db.execute("""INSERT INTO range_chunks(id,job_id,range_start,range_end,next_id,status,created_at,updated_at)
                                 VALUES(?,?,?,?,?,'queued',?,?)""",(next_id(db,"range_chunks"),job["id"],lo,hi,lo,time.time(),time.time()))
                 db.execute("UPDATE jobs SET next_start=? WHERE id=?",(hi+1,job["id"]))
@@ -716,7 +831,14 @@ class Coordinator:
         c["job_storage"] = bool(job["job_storage"])
         c.update({k:job[k] for k in ("rate_limit","max_retries","request_timeout_seconds","min_free_space_gb")})
         c.update(self.assignment_settings(db,job,w))
-        if job["source_mode"] != "range":
+        c["source_mode"] = job["source_mode"]
+        if job["source_mode"] == "kinescope_download":
+            source = row(db, """SELECT json_extract(m.data,'$.source_url') AS url FROM scan_downloads s
+                JOIN items i ON i.job_id=s.scan_job_id AND i.external_id=s.external_id
+                LEFT JOIN media_metadata m ON m.item_id=i.id WHERE s.download_job_id=?""",job["id"])
+            c["source_url"] = (provider_settings.public_page_url(source["url"]) if source else None
+                               ) or f"https://kinescope.io/{c['range_start']}"
+        if job["source_mode"] in CATALOG_MODES:
             records = rows(db, """SELECT slot,video_id,play_link,title FROM job_videos WHERE job_id=?
                                   AND slot BETWEEN ? AND ? ORDER BY slot""", job["id"], c["range_start"], c["range_end"])
             c.update(source_mode=job["source_mode"], project_id=job["project_id"],
@@ -750,8 +872,11 @@ class Coordinator:
         serialized=json.dumps(metrics,allow_nan=False)
         if type(data.get("workspace_kinescope")) is bool:
             db.execute("UPDATE workers SET workspace_kinescope=? WHERE id=?", (data["workspace_kinescope"],wid))
+        if type(data.get("stream_download")) is bool:
+            db.execute("UPDATE workers SET stream_download=? WHERE id=?", (data["stream_download"],wid))
         db.execute("UPDATE workers SET last_heartbeat=?,metrics=? WHERE id=?",(now,serialized,wid))
         db.execute("INSERT INTO worker_metrics(worker_id,ts,data) VALUES(?,?,?)",(wid,now,serialized))
+        remote_deploy.record_presence(db,wid,now)
         action="idle"
         threads=w["thread_override"] or w["threads"]
         if data.get("chunk_id") is not None:
@@ -837,26 +962,50 @@ class Coordinator:
             db.execute("UPDATE jobs SET status='completed',updated_at=? WHERE id=?",(time.time(),job["id"]))
             event(db,"finish","completed",job=job["id"])
 
-    def progress(self,db,wid,c,data):
+    def progress(self,db,wid,c,data,*,central=False):
         eid=integer(data.get("external_id"),"external_id",c["range_start"],c["range_end"])
         status=data.get("status")
-        if status not in FINAL_STATES:
+        mode = get_job(db,c["job_id"])["source_mode"]
+        scanning = mode == "kinescope_scan"
+        if status not in FINAL_STATES and not (scanning and status == "found"):
             raise Problem(400,"Нужен итоговый статус ID")
         # The fencing token is checked before idempotency; expired owners cannot alter results.
         retry_item = c["status_before_retry"] and row(db,
             "SELECT external_id FROM retry_items WHERE chunk_id=? AND external_id=?",c["id"],eid)
         if not retry_item and row(db,"SELECT id FROM items WHERE job_id=? AND external_id=?",c["job_id"],eid):
             return {"ok":True,"duplicate":True}
+        if scanning and not retry_item and eid!=c["next_id"]:
+            raise Problem(409,"Нарушена последовательность проверки ID")
         if c["status_before_retry"] and not retry_item:
             raise Problem(409,"ID отсутствует в очереди повтора")
         meta=data.get("metadata") or {}
         info=data.get("file") or {}
         if not isinstance(info,dict) or not isinstance(meta,dict):
             raise Problem(400,"Некорректные метаданные")
+        redirects = []
+        if scanning:
+            if info or status == "completed":
+                raise Problem(400,"Поисковое задание принимает только результаты проверки")
+            reported = meta.get("redirects", [])
+            if isinstance(reported, list):
+                for hop in reported[:provider_settings.PUBLIC_PAGE_REDIRECT_LIMIT]:
+                    if (isinstance(hop, (tuple, list)) and len(hop) == 2 and type(hop[0]) is int
+                            and hop[0] in provider_settings.PUBLIC_PAGE_REDIRECT_CODES):
+                        target = provider_settings.public_page_url(hop[1])
+                        if target:
+                            redirects.append(f"HTTP {hop[0]} → {target.partition('?')[0]}")
+            if status == "found":
+                url = provider_settings.public_page_url(meta.get("source_url"))
+                meta = {"title": str(meta.get("title", ""))[:1024], "download_allowed": meta.get("download_allowed") is True,
+                        "source_url": url or f"https://kinescope.io/{eid}"}
+            else:
+                meta = {}
         file_path=None
         if info or status=="completed":
+            if mode=="kinescope_download" and not central:
+                raise Problem(400,"Координатор ещё не принял файл")
             file_path=bounded_string(info.get("path") or info.get("storage_path") or info.get("local_path"),"path",2048)
-            root=get_worker(db,wid)["storage_path"]
+            root=str(self.central_root.resolve()) if central else get_worker(db,wid)["storage_path"]
             mod=ntpath if ntpath.splitdrive(root)[0] else posixpath
             try:
                 safe=mod.isabs(file_path) and mod.normcase(mod.commonpath([mod.normpath(root),mod.normpath(file_path)]))==mod.normcase(mod.normpath(root))
@@ -876,13 +1025,13 @@ class Coordinator:
                        (c["job_id"],eid,c["id"],wid,status,err,now)).lastrowid
         if meta:
             db.execute("INSERT INTO media_metadata VALUES(?,?)",(iid,json.dumps(meta,allow_nan=False)))
-        if info or status=="failed":
+        if info or status=="failed" and not scanning:
             did=db.execute("INSERT INTO downloads(item_id,worker_id,attempt,status,ts) VALUES(?,?,?,?,?)",
                            (iid,wid,c["attempt"],status,now)).lastrowid
             if info:
                 size=integer(info.get("size",info.get("size_bytes",0)),"size")
-                db.execute("INSERT INTO files(id,download_id,storage_path,data,size,reported_root) VALUES(?,?,?,?,?,?)",
-                           (next_id(db,"files"),did,file_path,json.dumps(info,allow_nan=False),size,root))
+                db.execute("INSERT INTO files(id,download_id,storage_path,data,size,reported_root,central) VALUES(?,?,?,?,?,?,?)",
+                           (next_id(db,"files"),did,file_path,json.dumps(info,allow_nan=False),size,root,int(central)))
         if not retry_item and eid==c["next_id"]:
             nxt=eid+1
             for (present,) in db.execute("SELECT external_id FROM items WHERE chunk_id=? AND external_id>=? ORDER BY external_id",(c["id"],nxt)):
@@ -892,6 +1041,16 @@ class Coordinator:
             db.execute("UPDATE range_chunks SET next_id=?,updated_at=? WHERE id=?",(nxt,now,c["id"]))
         if status in ("failed","forbidden"):
             event(db,"check",status,"Обработка ID завершена",c["job_id"],wid,c["id"],eid,err or status)
+        if mode == "kinescope_download":
+            db.execute("""INSERT INTO audit_log(ts,actor,operation,job_id,worker_id,result,external_id,message)
+                          VALUES(?,?,?,?,?,?,?,?)""", (now,"agent:"+wid,"stream.download",c["job_id"],wid,status,eid,
+                            "HLS" if status=="completed" else err or status))
+        if redirects:
+            message = " → ".join([f"https://kinescope.io/{eid}", *redirects])
+            if err:
+                message += f" ({err})"
+            db.execute("""INSERT INTO audit_log(ts,actor,operation,job_id,worker_id,result,external_id,message)
+                          VALUES(?,?,?,?,?,?,?,?)""", (now,"agent:"+wid,"kinescope.redirect",c["job_id"],wid,status,eid,message))
         return {"ok":True}
 
     def worker_op(self,db,wid,op,data):
@@ -1004,7 +1163,9 @@ def page_param(query,key,default,maximum):
 
 
 def select_log(db,query,jid=None,table="events"):
-    cols=("job_id","worker_id","external_id","result","operation") if table=="events" else ("job_id","worker_id","result","operation","actor")
+    cols=("job_id","worker_id","external_id","result","operation")
+    if table=="audit_log":
+        cols += ("actor", "message")
     cond=[]
     args=[]
     if jid is not None:
@@ -1022,9 +1183,64 @@ def select_log(db,query,jid=None,table="events"):
                 raise Problem(400,"Некорректное время") from None
             cond.append("ts"+op+"?")
             args.append(val)
+    if table=="audit_log":
+        if "anchor" in query:
+            cond.append("id<=?")
+            args.append(page_param(query,"anchor",0,MAX_ID))
+        term=query.get("q",[""])[0].strip().casefold()
+        if term:
+            db.create_function("casefold",1,str.casefold)
+            fields=" || ' ' || ".join(f"coalesce({k},'')" for k in cols)
+            cond.append(f"instr(casefold({fields}),?)>0")
+            args.append(term)
     where=" WHERE "+" AND ".join(cond) if cond else ""
     return rows(db,f"SELECT * FROM {table}{where} ORDER BY id DESC LIMIT ? OFFSET ?",*args,
                 page_param(query,"limit",100,5000),page_param(query,"offset",0,MAX_ID))
+
+
+def select_feed(db, query):
+    cond = ["i.status='found'", "j.source_mode='kinescope_scan'", "j.status!='deleting'"]
+    args = []
+    if query.get("unqueued") == ["1"]:
+        cond.append("sd.download_job_id IS NULL")
+    if "job_id" in query:
+        cond.append("j.id=?")
+        args.append(page_param(query,"job_id",0,MAX_ID))
+    term = query.get("q",[""])[0].strip().casefold()
+    if len(term)>256:
+        raise Problem(400,"Слишком длинный поисковый запрос")
+    title = "coalesce(json_extract(m.data,'$.title'),'')"
+    if term:
+        db.create_function("casefold",1,str.casefold)
+        cond.append(f"(instr(casefold({title}),?)>0 OR instr(CAST(i.external_id AS TEXT),?)>0)")
+        args.extend([term,term])
+    where = " WHERE " + " AND ".join(cond)
+    source = """ FROM items i JOIN jobs j ON i.job_id=j.id JOIN media_metadata m ON m.item_id=i.id
+        LEFT JOIN scan_downloads sd ON sd.scan_job_id=i.job_id AND sd.external_id=i.external_id
+        LEFT JOIN jobs d ON d.id=sd.download_job_id
+        LEFT JOIN items result ON result.job_id=d.id AND result.external_id=i.external_id"""
+    fields = f"""i.job_id,CAST(i.external_id AS TEXT) AS external_id,i.ts,{title} AS title,
+        coalesce(json_extract(m.data,'$.source_url'),'https://kinescope.io/' || i.external_id) AS source_url,
+        json_extract(m.data,'$.download_allowed') AS download_allowed,d.id AS download_job_id,
+        result.error AS download_error,
+        (coalesce(result.status IN ('skipped','failed'),0) OR
+         (d.status='stopped' AND result.status IS NULL)) AS download_can_retry,
+        CASE WHEN result.status='completed' THEN 'ready'
+             WHEN d.status IN ('paused','pausing') THEN 'paused'
+             WHEN d.status='running' AND EXISTS (
+                 SELECT 1 FROM range_chunks rc WHERE rc.job_id=d.id AND rc.status='leased'
+             ) THEN 'running'
+             WHEN d.status='running' THEN 'queued'
+             WHEN d.status='stopped' AND result.status IS NULL THEN 'stopped'
+             WHEN result.status IN ('skipped','forbidden') THEN 'unavailable'
+             WHEN result.status IS NOT NULL OR d.status IN ('completed','stopped','failed') THEN 'failed'
+             WHEN d.id IS NOT NULL THEN 'queued'
+             ELSE 'found' END AS download_state"""
+    total = db.execute("SELECT count(*)"+source+where,args).fetchone()[0]
+    listings = rows(db,"SELECT "+fields+source+where+" ORDER BY i.ts DESC,i.id DESC LIMIT ? OFFSET ?",*args,
+                    page_param(query,"limit",25,100),page_param(query,"offset",0,MAX_ID))
+    jobs = rows(db,"SELECT id,name FROM jobs WHERE source_mode='kinescope_scan' ORDER BY id DESC")
+    return {"items":listings,"jobs":jobs,"total":total}
 
 
 def select_items(db,jid,query,export=False):
@@ -1097,6 +1313,10 @@ class Handler(BaseHTTPRequestHandler):
             for token,identity in self.server.tokens.items():
                 if hmac.compare_digest(header[7:],token):
                     return identity
+            with self.server.svc.transaction(False) as db:
+                remote_worker = remote_deploy.worker_for_token(db, header[7:])
+            if remote_worker:
+                return "agent", remote_worker
             fleet_identity = server_fleet.identify_local_worker(header[7:])
             if fleet_identity:
                 return fleet_identity
@@ -1118,6 +1338,77 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(data,dict):
             raise Problem(400,"Ожидается объект JSON")
         return data
+
+    def receive_media(self,wid,query):
+        svc=self.server.svc
+        cid=page_param(query,"chunk_id",0,MAX_ID)
+        attempt=page_param(query,"attempt",0,MAX_ID)
+        envelope={"chunk_id":cid,"attempt":attempt}
+        size=self.headers.get("Content-Length","")
+        checksum=self.headers.get("X-Content-SHA256","")
+        suffix=self.headers.get("X-Video-Suffix","")
+        if (self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length",[]))!=1
+                or not re.fullmatch(r"[0-9]{1,11}",size) or not 0<int(size)<=16*1024**3
+                or not re.fullmatch(r"[0-9a-f]{64}",checksum)
+                or suffix not in {".mp4",".mov",".webm"}):
+            raise Problem(400,"Некорректные параметры передачи файла")
+        size=int(size)
+        details = {}
+        for key, header, upper in (("duration_ms","X-Video-Duration-Ms",86_405_000),("height","X-Video-Height",16384)):
+            value = self.headers.get(header)
+            if value is not None:
+                if not re.fullmatch(r"[0-9]{1,9}",value) or not 0<int(value)<=upper:
+                    raise Problem(400,"Некорректные параметры видеодорожки")
+                details[key] = int(value)
+        with svc.transaction(False) as db:
+            chunk=svc.current(db,wid,envelope)
+            job=get_job(db,chunk["job_id"])
+            if job["source_mode"]!="kinescope_download" or job["status"] not in {"running","pausing"}:
+                raise Problem(409,"Передача не относится к активному заданию скачивания")
+        jid,eid=job["id"],chunk["range_start"]
+        root=svc.central_root
+        root.mkdir(parents=True,exist_ok=True)
+        temporary=None
+        try:
+            with tempfile.NamedTemporaryFile(dir=root,prefix=".incoming-",delete=False) as output:
+                temporary=Path(output.name)
+                self.connection.settimeout(30)
+                digest=hashlib.sha256()
+                remaining=size
+                while remaining:
+                    block=self.rfile.read(min(remaining,256*1024))
+                    if not block:
+                        raise Problem(400,"Передача файла прервана")
+                    output.write(block)
+                    digest.update(block)
+                    remaining-=len(block)
+                output.flush()
+                os.fsync(output.fileno())
+            if not hmac.compare_digest(digest.hexdigest(),checksum):
+                raise Problem(422,"Контрольная сумма файла не совпала")
+            with svc.transaction() as db:
+                chunk=svc.current(db,wid,envelope)
+                if not row(db,"SELECT 1 FROM items WHERE job_id=? AND external_id=? AND status='completed'",jid,eid):
+                    target=job_deletion.checked_path(root.resolve(),("jobs",str(jid),str(eid),"video"+suffix))
+                    target.parent.mkdir(parents=True,exist_ok=True)
+                    finding=row(db,"""SELECT m.data FROM scan_downloads d JOIN items i ON i.job_id=d.scan_job_id
+                        AND i.external_id=d.external_id JOIN media_metadata m ON m.item_id=i.id
+                        WHERE d.download_job_id=?""",jid)
+                    original = json.loads(finding["data"]) if finding else {}
+                    source_url = provider_settings.public_page_url(original.get("source_url"))
+                    temporary.replace(target)
+                    svc.progress(db,wid,chunk,{"external_id":eid,"status":"completed",
+                        "metadata":{"title":original.get("title") or f"Видео {eid}",
+                                    "source_url":source_url or f"https://kinescope.io/{eid}",**details},
+                        "file":{"storage_path":str(target),"size":size,"sha256":checksum}},central=True)
+        except OSError as exc:
+            if isinstance(exc,(TimeoutError,ConnectionError)):
+                raise
+            raise Problem(503,"Координатор не смог записать файл") from exc
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        self.response(200,{"ok":True})
 
     def dispatch(self):
         url=urlsplit(self.path)
@@ -1143,6 +1434,14 @@ class Handler(BaseHTTPRequestHandler):
             gallery.stream(self, path, size, query.get("download") == ["1"])
             return
         role,actor=self.authenticate()
+        if self.command=="PUT":
+            self.close_connection=True
+            if len(parts)!=3 or parts[0]!="workers" or parts[2]!="media":
+                raise Problem(404,"Маршрут не найден")
+            if role!="agent" or actor!=parts[1]:
+                raise Problem(403,"Требуется удостоверение этого узла")
+            self.receive_media(actor,query)
+            return
         data={} if self.command=="GET" else self.body()
         svc=self.server.svc
 
@@ -1155,20 +1454,27 @@ class Handler(BaseHTTPRequestHandler):
             require("administrator")
             jid=self.job_id(parts[1])
             with svc.transaction() as db:
-                job=get_job(db,jid)
-                if job["status"] not in {"created","stopped","completed","failed","paused","deleting"}:
-                    raise Problem(409,"Остановите задание перед удалением файлов.")
-                if db.execute("SELECT 1 FROM range_chunks WHERE job_id=? AND status='leased'", (jid,)).fetchone():
-                    raise Problem(409,"Дождитесь освобождения рабочих блоков.")
-                draining = db.execute("SELECT worker_id FROM draining_workers WHERE job_id=?", (jid,)).fetchall()
-                if draining:
-                    names = ", ".join(w[0] for w in draining)
-                    raise Problem(409,f"Ожидается подтверждение остановки от узлов: {names}. Проверьте связь и повторите удаление.")
-                db.execute("UPDATE jobs SET status='deleting' WHERE id=?", (jid,))
+                get_job(db,jid)
+                batch=rows(db,"""SELECT id,status FROM jobs WHERE id=? OR id IN (
+                    SELECT download_job_id FROM scan_downloads WHERE scan_job_id=?) ORDER BY id DESC""",jid,jid)
+                for job in batch:
+                    target=job["id"]
+                    if job["status"] not in {"created","stopped","completed","failed","paused","deleting"}:
+                        raise Problem(409,f"Остановите задание №{target} перед удалением файлов.")
+                    if row(db,"SELECT 1 FROM range_chunks WHERE job_id=? AND status='leased'",target):
+                        raise Problem(409,"Дождитесь освобождения рабочих блоков.")
+                    draining=rows(db,"SELECT worker_id FROM draining_workers WHERE job_id=?",target)
+                    if draining:
+                        names=", ".join(w["worker_id"] for w in draining)
+                        raise Problem(409,f"Ожидается подтверждение остановки от узлов: {names}. Проверьте связь и повторите удаление.")
+                db.executemany("UPDATE jobs SET status='deleting' WHERE id=?",[(job["id"],) for job in batch])
             with svc.transaction() as db:
-                job=get_job(db,jid)
-                job_deletion.remove(db,job)
-                audit(db,actor,"delete",job=jid)
+                for job in batch:
+                    target=job["id"]
+                    saved=row(db,"SELECT * FROM jobs WHERE id=?",target)
+                    if saved:
+                        job_deletion.remove(db,saved,svc.central_root)
+                        audit(db,actor,"delete",job=target)
             self.response(200,{"deleted":jid})
             return
         if parts == ["settings", "kinescope"] and method in ("GET","POST"):
@@ -1236,20 +1542,31 @@ class Handler(BaseHTTPRequestHandler):
             self.response(200,result)
 
     def route(self,db,svc,method,p,q,data,actor,role,require):
+        if role=="agent" and row(db,"SELECT 1 FROM managed_servers WHERE id=? AND retired_at IS NOT NULL",actor):
+            raise Problem(403,"Сервер удалён")
         if method=="GET":
             require("viewer")
             if p==["me"]:
-                return {"role":role}
+                return {"role":role, "kinescope_only":svc.kinescope_only}
+            if p==["servers"]:
+                require("administrator")
+                return remote_deploy.list_servers(db) if svc.kinescope_only else []
+            if len(p)==2 and p[0]=="servers":
+                require("administrator")
+                return remote_deploy.get_server(db,identifier(p[1]))
             if p == ["gallery"]:
                 term = q.get("q", [""])[0]
                 if len(term) > 256:
                     raise Problem(400, "Слишком длинный поисковый запрос")
                 return gallery.listing(db, term, page_param(q,"offset",0,MAX_ID), page_param(q,"limit",24,100),
                                        q.get("project_id",[None])[0], self.job_id(q["job_id"][0]) if "job_id" in q else None)
+            if p==["feed"]:
+                return select_feed(db,q)
             if p==["jobs"]:
                 return [svc.job_summary(db,k[0]) for k in db.execute("SELECT id FROM jobs ORDER BY id DESC")]
             if p==["workers"]:
-                return [svc.worker_summary(db,k[0]) for k in db.execute("SELECT id FROM workers ORDER BY id")]
+                return [svc.worker_summary(db,k[0]) for k in db.execute("""SELECT w.id FROM workers w
+                    LEFT JOIN managed_servers s ON s.id=w.id WHERE s.retired_at IS NULL ORDER BY w.id""")]
             if p==["events"]:
                 return select_log(db,q)
             if p==["audit"]:
@@ -1296,14 +1613,29 @@ class Handler(BaseHTTPRequestHandler):
                 if len(p)==2:
                     return worker
                 if p[2:]==["metrics"]:
+                    since=time.time()-page_param(q,"seconds",3600,86400) if "seconds" in q else 0
                     return [dict(ts=r["ts"],**{"metrics":json.loads(r["data"])}) for r in
-                            rows(db,"SELECT * FROM worker_metrics WHERE worker_id=? ORDER BY id DESC LIMIT ?",
-                                 wid,page_param(q,"limit",60,5000))]
+                            rows(db,"SELECT * FROM worker_metrics WHERE worker_id=? AND ts>=? ORDER BY id DESC LIMIT ?",
+                                 wid,since,page_param(q,"limit",60,5000))]
+        elif p==["feed","downloads"] and method=="POST":
+            require("operator")
+            return svc.queue_downloads(db,data,actor)
+        elif len(p)==2 and p[0]=="servers" and method=="DELETE":
+            require("administrator")
+            result=remote_deploy.retire(db,identifier(p[1]))
+            audit(db,actor,"server.remove",worker=result["id"])
+            return result
+        elif len(p)==3 and p[0]=="servers" and p[2]=="retry" and method=="POST":
+            require("administrator")
+            result=remote_deploy.queue(svc,db,data,actor,retry_id=identifier(p[1]))
+            audit(db,actor,"server.retry",worker=result["id"])
+            return result
         elif p == ["servers"] and method == "POST":
             require("administrator")
-            result = server_fleet.create_local_worker(db, data)
-            if result.get("created"):
-                audit(db,actor,"server.create",worker=result["id"])
+            if not svc.kinescope_only:
+                raise Problem(409,"Добавление серверов доступно в режиме удалённой установки")
+            result = remote_deploy.queue(svc,db,data,actor)
+            audit(db,actor,"server.deploy",worker=result["id"])
             return result
         elif p==["workers","register"] and method=="POST":
             if role!="agent":
@@ -1339,7 +1671,7 @@ class Handler(BaseHTTPRequestHandler):
             self.dispatch()
         except Problem as exc:
             self.response(exc.code,{"error":str(exc)})
-        except (gallery.GalleryError, server_fleet.FleetError) as exc:
+        except (gallery.GalleryError, remote_deploy.DeployError) as exc:
             self.response(exc.status, {"error": str(exc)})
         except sqlite3.OperationalError:
             self.response(503,{"error":"Хранилище временно недоступно"})
@@ -1348,7 +1680,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionError,TimeoutError):
             return
 
-    do_GET=do_POST=do_PATCH=do_DELETE=handle_api
+    do_GET=do_POST=do_PATCH=do_DELETE=do_PUT=handle_api
 
 
 class Server(ThreadingHTTPServer):
@@ -1384,6 +1716,7 @@ def main():
 
 def serve(args, svc, tokens):
     with svc.transaction() as db:
+        remote_deploy.recover_interrupted(db,time.time())
         # Keep user IDs for historical audits. Grants reflect the active configuration.
         db.execute("DELETE FROM user_roles")
         for role,actor in tokens.values():

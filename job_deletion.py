@@ -36,13 +36,17 @@ def relative_parts(record):
         raise GalleryError(409,"Путь файла не принадлежит узлу") from None
 
 
-def remove(db, job):
+def remove(db, job, central_root=None):
     jid = job["id"]
-    records = db.execute("""SELECT i.job_id,d.worker_id,f.storage_path,coalesce(f.reported_root,w.storage_path) AS reported_root
+    records = db.execute("""SELECT i.job_id,d.worker_id,f.storage_path,f.central,coalesce(f.reported_root,w.storage_path) AS reported_root
         FROM files f JOIN downloads d ON d.id=f.download_id JOIN items i ON i.id=d.item_id
         JOIN workers w ON w.id=d.worker_id""").fetchall()
-    writers = {(r["worker_id"],r["reported_root"]) for r in records if r["job_id"]==jid}
-    if job["job_storage"]:
+    writers = {(None if r["central"] else r["worker_id"],r["reported_root"])
+               for r in records if r["job_id"]==jid}
+    if job["source_mode"]=="kinescope_download":
+        if central_root and central_root.is_dir():
+            writers.add((None, str(central_root)))
+    elif job["job_storage"]:
         writers.update(tuple(r) for r in db.execute("""SELECT DISTINCT h.worker_id,w.storage_path
             FROM item_state_history h JOIN workers w ON w.id=h.worker_id WHERE h.job_id=? AND h.status='downloading'
             UNION SELECT worker_id,storage_path FROM previous_job_storage WHERE job_id=?""",(jid,jid)))
@@ -50,15 +54,15 @@ def remove(db, job):
     files, directories, protected, protected_dirs = set(), set(), set(), set()
     try:
         for wid, reported in writers:
-            root = configured_root(wid, reported)
+            root = configured_root(wid, reported) if wid else Path(reported)
             if root is None or not root.is_dir():
                 raise GalleryError(409,f"Хранилище {wid} недоступно. Подключите его и повторите удаление.")
             roots[wid, reported] = root.resolve(strict=True)
         # Legacy jobs can reference the same physical file, even via different workers.
         for record in records:
-            location = record["worker_id"], record["reported_root"]
+            location = (None if record["central"] else record["worker_id"]), record["reported_root"]
             if location not in roots:
-                root = configured_root(*location)
+                root = configured_root(*location) if location[0] else Path(location[1])
                 roots[location] = root.resolve() if root else None
             root = roots[location]
             if root is None:

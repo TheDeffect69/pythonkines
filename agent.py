@@ -1,6 +1,7 @@
 """Worker for the controlled video laboratory fixture. Python standard library only."""
 import argparse
 import provider_settings
+import stream_download
 import concurrent.futures
 import contextlib
 import datetime
@@ -15,12 +16,14 @@ import random
 import re
 import shutil
 import signal
+import ssl
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from html.parser import HTMLParser
 from pathlib import Path
 
 
@@ -45,6 +48,14 @@ class DiskUnavailable(SourceError):
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+class PublicPageRedirectResponse(urllib.request.HTTPRedirectHandler):
+    # The caller validates each target and acquires a rate permit before following it.
+    def http_error_302(self, req, fp, code, msg, headers):
+        return fp
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 def retry_seconds(header):
@@ -271,6 +282,95 @@ class Kinescope:
         return info
 
 
+class PublicVideoPage(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.meta = {}
+        self.download_links = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        key = attrs.get("property") or attrs.get("name")
+        if tag == "meta" and key and attrs.get("content"):
+            self.meta.setdefault(key.lower(), attrs["content"])
+        if tag == "a" and "download" in attrs and attrs.get("href"):
+            self.download_links.append(attrs["href"])
+
+
+class PublicKinescope(Kinescope):
+    """Read metadata from standard public player pages."""
+
+    def __init__(self):
+        self.http = urllib.request.build_opener(NoRedirect())
+        self.pages = urllib.request.build_opener(PublicPageRedirectResponse())
+
+    def read_page(self, page, timeout, permit, report, on_redirect):
+        visited = {page}
+        while True:
+            permit("check")
+            request = urllib.request.Request(page, headers={"Accept": "text/html"})
+            with open_source(self.pages, request, timeout) as response:
+                report(response.status)
+                if response.status not in provider_settings.PUBLIC_PAGE_REDIRECT_CODES:
+                    if response.status != 200 or response.headers.get_content_type() != "text/html":
+                        raise SourceError("failed", "unexpected_page_type")
+                    content = response.read(2 * 1024 * 1024 + 1)
+                    if len(content) > 2 * 1024 * 1024:
+                        raise SourceError("failed", "page_too_large")
+                    return page, content, response.headers.get_content_charset() or "utf-8"
+                if len(visited) > provider_settings.PUBLIC_PAGE_REDIRECT_LIMIT:
+                    raise SourceError("failed", "too_many_redirects")
+                location = response.headers.get("Location")
+                if not location:
+                    raise SourceError("failed", "missing_redirect_location")
+                try:
+                    # Resolve relative paths only after rejecting malformed header values.
+                    if not re.fullmatch(r"[!-~]{1,2048}", location) or "\\" in location:
+                        raise ValueError
+                    target = provider_settings.public_page_url(urllib.parse.urljoin(page, location))
+                except ValueError:
+                    target = None
+                if not target:
+                    raise SourceError("failed", "invalid_redirect_target")
+                if target in visited:
+                    raise SourceError("failed", "redirect_loop")
+                if on_redirect is not None:
+                    on_redirect(response.status, target)
+                visited.add(target)
+                page = target
+
+    def metadata(self, item, timeout, permit, report, *, on_redirect=None):
+        page, content, encoding = self.read_page(f"https://kinescope.io/{item}", timeout, permit, report, on_redirect)
+        parser = PublicVideoPage()
+        try:
+            parser.feed(content.decode(encoding, errors="replace"))
+            parser.close()
+        except LookupError:
+            raise SourceError("failed", "unknown_page_encoding") from None
+        twitter_player = provider_settings.public_page_url(parser.meta.get("twitter:player"))
+        twitter_video = (parser.meta.get("twitter:card", "").lower() == "player"
+                         and twitter_player and re.fullmatch(r"/embed/[A-Za-z0-9_-]{1,128}/?",
+                                                            urllib.parse.urlsplit(twitter_player).path))
+        if not (twitter_video or parser.meta.get("og:type", "").lower() in {"video", "video.other", "video.movie", "video.episode"}
+                or any(parser.meta.get(key) for key in ("og:video", "og:video:url", "og:video:secure_url"))):
+            raise SourceError("failed", "unrecognized_player_page")
+        data = {"id": item, "source_url": page, "title": parser.meta.get("og:title") or parser.meta.get("twitter:title", ""),
+                "download_allowed": False}
+        mime_types = {".mp4":"video/mp4", ".webm":"video/webm", ".mov":"video/quicktime"}
+        for href in parser.download_links:
+            if len(href) > 4096:
+                continue
+            try:
+                link = self.url(urllib.parse.urljoin(page, href))
+                mime = mime_types.get(Path(urllib.parse.urlsplit(link).path).suffix.lower())
+            except (SourceError, ValueError):
+                continue
+            if mime:
+                data.update(download_allowed=True, download_url=link, mime_type=mime, size=0, sha256=None)
+                break
+        return data
+
+
 def download(source, route, item_id, expected_size, expected_hash, root, timeout,
              reserve, permit, cancel, on_bytes=lambda n: None, on_start=lambda status, offset: None,
              mime_type="video/mp4", hash_type="sha256", *, shared_worker=None):
@@ -404,7 +504,13 @@ class Coordinator:
         if url.scheme == "http" and url.hostname not in {"127.0.0.1", "::1", "localhost"}:
             raise ValueError("remote coordinator requires HTTPS")
         self.origin = origin.rstrip("/")
-        self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        handlers=[urllib.request.ProxyHandler({}),NoRedirect()]
+        ca_file=os.getenv("LAB_COORDINATOR_CA_FILE")
+        if ca_file:
+            context=ssl.create_default_context()
+            context.load_verify_locations(cafile=ca_file)
+            handlers.append(urllib.request.HTTPSHandler(context=context))
+        self.http = urllib.request.build_opener(*handlers)
         self.token = token
         self.coordinator_timeouts = 0
         self.counter_lock = threading.Lock()
@@ -414,8 +520,22 @@ class Coordinator:
                                      json.dumps(body).encode(),
                                      {"Content-Type": "application/json",
                                       "Authorization": "Bearer " + self.token})
+        return self.request(req)
+
+    def upload(self, worker, chunk, path, checksum, details=None):
+        query=urllib.parse.urlencode({"chunk_id":chunk["id"],"attempt":chunk["attempt"]})
+        with path.open("rb") as stream:
+            headers = {"Authorization":"Bearer "+self.token,"Content-Length":str(path.stat().st_size),
+                       "X-Content-SHA256":checksum,"X-Video-Suffix":path.suffix}
+            if details:
+                headers.update({"X-Video-Duration-Ms":str(details["duration_ms"]),
+                                "X-Video-Height":str(details["height"])})
+            req=urllib.request.Request(f"{self.origin}/api/workers/{worker}/media?{query}", stream, headers, method="PUT")
+            return self.request(req,timeout=60)
+
+    def request(self, req, timeout=12):
         try:
-            with self.http.open(req, timeout=12) as resp:
+            with self.http.open(req, timeout=timeout) as resp:
                 return json.load(resp)
         except urllib.error.HTTPError as err:
             with err:
@@ -475,7 +595,7 @@ class Monitor:
             rows = [x.copy() for x in self.items.values()]
             values = dict(self.stats, http_statuses=dict(self.codes), active_items=rows,
                           active_checks=sum(x.get("status") == "checking" for x in rows),
-                          active_downloads=sum(x.get("status") == "downloading" for x in rows),
+                          active_downloads=sum(x.get("status") in {"downloading","assembling","transferring"} for x in rows),
                           total_space_gb=disk.total/2**30, free_space_gb=disk.free/2**30,
                           uptime_seconds=now-self.start)
             elapsed = max(now-self.last, 0.001)
@@ -584,6 +704,7 @@ class Worker:
         workspace_token = provider_settings.current_token(self.provider_file)
         self.kinescope = source if isinstance(source, Kinescope) else (
             Kinescope({}, workspace_token) if workspace_token else None)
+        self.public_kinescope = PublicKinescope()
         self.id, self.threads, self.interval = worker_id, threads, heartbeat
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -615,7 +736,8 @@ class Worker:
         self.refresh_provider()
         with self.lock:
             active = self.active
-        payload = dict(metrics=self.metrics.snapshot(), workspace_kinescope=self.kinescope is not None)
+        payload = dict(metrics=self.metrics.snapshot(), workspace_kinescope=self.kinescope is not None,
+                       stream_download=stream_download.available())
         now = time.monotonic()
         if now >= self.next_storage_check:
             try:
@@ -663,7 +785,8 @@ class Worker:
                     if not registered:
                         self.api.post("workers/register", dict(id=self.id, name=self.id, threads=self.threads,
                                           storage_path=str(self.root), version="1.0",
-                                          workspace_kinescope=self.kinescope is not None))
+                                          workspace_kinescope=self.kinescope is not None, public_scan=True,
+                                          stream_download=stream_download.available()))
                         self.heartbeat()
                         registered = True
                         if beat is None:
@@ -796,7 +919,8 @@ class Worker:
                 exhausted = False
                 while not exhausted or futures:
                     cancel()
-                    while not exhausted and len(futures) < min(self.threads, self.max_connections):
+                    parallelism = 1 if chunk.get("source_mode") == "kinescope_scan" else self.threads
+                    while not exhausted and len(futures) < min(parallelism, self.max_connections):
                         item = next(pending, None)
                         if item is None:
                             exhausted = True
@@ -821,14 +945,36 @@ class Worker:
     def process_item(self, item, chunk, permit, cancel, pause, call, track=lambda state: None):
         meta = {}
         phase = "check"
-        catalog_mode = chunk.get("source_mode") in ("kinescope_project", "kinescope_range")
-        source = self.kinescope if catalog_mode else self.source
+        mode = chunk.get("source_mode")
+        catalog_mode = mode in ("kinescope_project", "kinescope_range")
+        if mode in ("kinescope_scan", "kinescope_download"):
+            source = self.public_kinescope
+        else:
+            source = self.kinescope if catalog_mode else self.source
         timeout = float(chunk.get("request_timeout_seconds", 20))
         retries = int(chunk.get("max_retries", 4))
         reserve = int(float(chunk.get("min_free_space_gb", 0)) * 2**30)
         for attempt in range(retries + 1):
             cancel()
             try:
+                if mode == "kinescope_download":
+                    phase = "check"
+                    track("checking")
+                    self.metrics.update(item, status="checking", bytes=0, size=None, segments_done=0, segments_total=0)
+                    page = provider_settings.public_page_url(chunk.get("source_url"))
+                    if not page or urllib.parse.urlsplit(page).path.rstrip("/") == f"/{item}":
+                        page = source.metadata(item, timeout, permit, self.metrics.http_status)["source_url"]
+                    if not stream_download.available():
+                        raise stream_download.StreamError("stream_tools_unavailable")
+                    manifest = stream_download.discover(page, timeout, permit, cancel)
+                    phase = "download"
+                    track("found")
+                    track("download_queued")
+                    self.metrics.add("found")
+                    self.metrics.update(item, status="download_queued")
+                    self.save_stream(item, chunk, source, manifest, page, timeout, reserve, permit, cancel, pause)
+                    return {"status":"completed"}
+
                 if phase == "check":
                     track("checking")
                     self.metrics.update(item, status="checking")
@@ -840,17 +986,27 @@ class Worker:
                             raise SourceError("failed", "invalid_workspace_lease")
                         data = source.metadata(item, timeout, permit, self.metrics.http_status,
                                                record=records.get(str(item)), project_id=project)
-                    else:
+                    elif mode == "kinescope_scan":
+                        redirects = []
+                        meta = {"redirects": redirects}
+                        data = source.metadata(item, timeout, permit, self.metrics.http_status,
+                                               on_redirect=lambda code, target: redirects.append((code, target)))
+                    elif source is not None:
                         data = source.metadata(item, timeout, permit, self.metrics.http_status)
+                    else:
+                        raise SourceError("failed", "unsupported_worker_source")
                     self.metrics.timing("check", time.monotonic()-started)
                     if not isinstance(data, dict) or type(data.get("id")) is not int or data["id"] != item:
                         raise SourceError("failed", "invalid_metadata")
-                    meta = dict(id=item, title=str(data.get("title", ""))[:1024],
+                    meta.update(id=item, title=str(data.get("title", ""))[:1024],
                                 source_url=data["source_url"], discovered_at=stamp())
                     if catalog_mode:
                         meta.update(video_id=data["video_id"], project_id=data["project_id"])
                     self.metrics.add("found")
                     track("found")
+                    if mode == "kinescope_scan":
+                        meta["download_allowed"] = data.get("download_allowed") is True
+                        return {"status": "found", "metadata": meta}
                     if data.get("download_allowed") is not True:
                         return {"status": "skipped", "metadata": meta}
                     download_url = source.url(data["download_url"])
@@ -890,7 +1046,7 @@ class Worker:
                 if isinstance(err, OSError) and err.errno == 28:
                     raise DiskUnavailable(max(reserve + 1, shutil.disk_usage(self.root).free + 1)) from None
                 failure = SourceError("retry_wait", "io_interrupted")
-            except SourceError as err:
+            except (SourceError, stream_download.StreamError) as err:
                 failure = err
             if failure.code == "insufficient_disk":
                 raise failure
@@ -915,6 +1071,46 @@ class Worker:
                 call("lifecycle", {})
             pause(delay_for(attempt, failure.retry_after))
 
+    def save_stream(self, item, chunk, source, manifest, page, timeout, reserve, permit, cancel, pause):
+        root = confined(self.root, self.root / "jobs" / str(chunk["job_id"]))
+        root.mkdir(parents=True, exist_ok=True)
+        check_disk(root, reserve)
+
+        def request(url):
+            permit("download")
+            response = source.open(stream_download.provider_url(url), timeout,
+                                   {"Referer": page.partition("?")[0]})
+            self.metrics.http_status(response.status)
+            if response.status != 200:
+                response.close()
+                raise stream_download.StreamError("stream_segment_incomplete", "retry_wait")
+            return response
+
+        with tempfile.TemporaryDirectory(prefix=f".stream-{chunk['attempt']}-", dir=root) as directory:
+            staging = Path(directory)
+            started = time.monotonic()
+            hls = stream_download.HLSDownload(staging, request, cancel, lambda size: check_disk(root, reserve, size),
+                lambda size: self.metrics.bytes(item, size),
+                lambda done, total: self.metrics.update(item, segments_done=done, segments_total=total))
+            tracks, expected, audio_expected = hls.localize(manifest)
+            self.metrics.timing("download", time.monotonic()-started)
+            self.metrics.update(item, status="assembling")
+            path, details = stream_download.assemble(staging, tracks, expected, audio_expected, cancel,
+                                                      lambda size: check_disk(root, reserve, size), hls.total_bytes)
+            checksum = digest(path, cancel)
+            self.metrics.update(item, status="transferring")
+            for attempt in range(3):
+                cancel()
+                try:
+                    self.api.upload(self.id, chunk, path, checksum, details)
+                    return
+                except APIError as error:
+                    if error.code in (401, 403, 404, 409, 410):
+                        raise Cancelled() from None
+                    if error.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                        raise stream_download.StreamError("stream_transfer_failed") from None
+                    pause(delay_for(attempt))
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -935,14 +1131,22 @@ def main():
     parser.add_argument("--download-rps", type=int, default=0)
     parser.add_argument("--max-connections", type=int, default=512)
     args = parser.parse_args()
-    token = os.environ.get("LAB_WORKER_TOKEN")
+    token = os.environ.get("LAB_WORKER_TOKEN", "")
+    token_file = os.environ.get("LAB_WORKER_TOKEN_FILE")
+    if not token and token_file:
+        try:
+            token = Path(token_file).read_text(encoding="ascii").strip()
+        except OSError:
+            parser.error("LAB_WORKER_TOKEN_FILE is not readable")
     if not token:
-        parser.error("LAB_WORKER_TOKEN is required")
+        parser.error("LAB_WORKER_TOKEN or LAB_WORKER_TOKEN_FILE is required")
     if args.source == "kinescope":
         if args.check_public_pages and not args.kinescope_index:
             parser.error("Legacy --check-public-pages requires --kinescope-index")
         index = json.loads(args.kinescope_index.read_text(encoding="utf-8-sig")) if args.kinescope_index else {}
         source = Kinescope(index,provider_settings.current_token(os.getenv("LAB_KINESCOPE_TOKEN_FILE")),args.check_public_pages)
+    elif args.source == "kinescope-public":
+        source = None
     else:
         source = Fixture(args.source)
     # A running demo supervisor from before the storage upgrade may still

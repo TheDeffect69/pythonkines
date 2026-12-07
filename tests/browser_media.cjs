@@ -47,7 +47,7 @@ demo.main()`;
   let diagnostic="";server.stderr.on("data",data=>{diagnostic=(diagnostic+data.toString()).slice(-1200);});
   server.stdout.on("data",data=>{diagnostic=(diagnostic+data.toString()).slice(-1200);});
   try {
-    await waitFor(async()=>fs.existsSync(path.join(state,"credentials.json"))&&(await fetch(origin)).ok,"coordinator");
+    await waitFor(async()=>fs.existsSync(path.join(state,"credentials.json"))&&(await fetch(origin+"/api/me").then(async response=>{await response.text();return response.status;}))===401,"coordinator");
     const token=JSON.parse(fs.readFileSync(path.join(state,"credentials.json"),"utf8")).admin;
     const read=async route=>{const res=await fetch(origin+"/api/"+route,{headers:{Authorization:"Bearer "+token}});assert.ok(res.ok,route+" HTTP "+res.status);return res.json();};
     await waitFor(async()=>(await read("workers")).length>=3,"initial workers");
@@ -57,30 +57,39 @@ demo.main()`;
     await page.goto(origin);
     await page.locator("#session-button").click();await page.locator("[name=token]").fill(token);
     await page.locator("#auth-form button.primary").click();
-    await page.locator("[data-tab=workers]").click();await page.locator("#add-server").click();
-    await page.locator("#server-form [name=threads]").fill("2");
-    await page.locator("#server-form button.primary").click();
-    await page.locator("#server-feedback").getByText(/worker-4 — на связи · heartbeat/).waitFor();
-    assert.equal((await read("workers/worker-4")).threads,2);
+    await page.locator("[data-tab=workers]").click();
     const serverRow=page.locator("#workers-list tbody tr").filter({hasText:"worker-2"});
+    await serverRow.waitFor();
+    assert.ok(await page.locator("#add-server").isHidden());
+    await page.locator("#preview-server-form").click();
+    const preview = page.locator("#server-form");
+    await preview.getByText("Предпросмотр.",{exact:false}).waitFor();
+    await preview.locator('[name=host]').fill("192.0.2.20");
+    await preview.locator('[name=password]').fill("test-preview");
+    await preview.locator('[name=auth_type]').selectOption("key");
+    await preview.locator('[name=private_key]').waitFor();
+    assert.ok(await preview.locator('[name=password]').isHidden());
+    assert.ok(await preview.locator("#server-submit").isDisabled());
+    await preview.getByRole("button",{name:"Отмена",exact:true}).click();
+    await page.locator("#preview-server-form").click();
+    assert.equal(await preview.locator('[name=host]').inputValue(),"");
+    assert.equal(await preview.locator('[name=password]').inputValue(),"");
+    await preview.getByRole("button",{name:"Отмена",exact:true}).click();
+    assert.equal((await read("workers")).length,3);
     await serverRow.locator("td").nth(2).click();
     assert.equal(await page.locator("#worker-title").textContent(),"worker-2");
+    await page.locator("#worker-charts svg").first().waitFor();
+    await page.locator("#metric-window").selectOption("3600");
+    await page.locator('#worker-charts svg[aria-label*="60 минут"]').first().waitFor();
     await serverRow.locator("td").first().getByRole("button").focus();
     async function create(name,mode,range) {
-      await page.locator("#new-job").click();const f=page.locator("#job-form");
-      await f.locator("[name=name]").fill(name);
-      await f.locator("[name=source_mode]").selectOption(mode);
-      if(mode!=="range") {
-        await page.route("**/api/kinescope/projects",route=>route.fulfill({json:[
-          {id:"other",name:"Other"},{id:"browser-test",name:"Browser test"}
-        ]}));
-        await f.locator("#load-projects").click();
-        await f.locator("#project-choice").selectOption("browser-test");
-        assert.equal(await f.locator("[name=project_id]").inputValue(),"browser-test");
-        await page.unroute("**/api/kinescope/projects");
-      }
-      if(range) await f.locator("[name=range]").fill(range);
-      await f.locator("button.primary").click();
+      await page.locator("[data-tab=jobs]").click();
+      const response=await fetch(origin+"/api/jobs",{method:"POST",
+        headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},
+        body:JSON.stringify({name,source_mode:mode,...(range?{range}:{}),
+          ...(mode==="range"?{}:{project_id:"browser-test"})})});
+      assert.ok(response.ok);
+      await page.locator("#jobs-list").getByRole("button",{name,exact:true}).click();
       await page.locator("#job-title").filter({hasText:name}).waitFor();
     }
     const action=name=>page.locator("#job-actions").getByRole("button",{name,exact:true});
@@ -90,6 +99,7 @@ demo.main()`;
     const mediaJob=(await read("jobs"))[0];
     await page.locator("#gallery-source").selectOption("job_id:"+mediaJob.id);
     const card=page.locator(".gallery-item").filter({hasText:"Проверка воспроизведения"});
+    await card.locator(".gallery-preview canvas").waitFor();
     await card.getByRole("button",{name:"Смотреть"}).click();
     await page.waitForFunction(()=>{const v=document.getElementById("gallery-player");return v.readyState>=2&&v.currentTime>0;});
     const duration=await page.locator("video").evaluate(v=>v.duration);
@@ -128,18 +138,15 @@ demo.main()`;
     await page.locator("#confirm-form button.danger").click();
     await waitFor(async()=>(await read("gallery")).total===0,"job deleted");
     assert.ok(!fs.existsSync(pathOnDisk));
-    await page.locator("#provider-settings").click();
-    const config=page.locator("#provider-form");
-    await config.getByLabel("API-токен Kinescope").fill("demo-provider-settings-test");
-    await config.getByRole("button",{name:"Сохранить"}).click();
+    assert.equal(await page.getByRole("button",{name:"Настройки Kinescope",exact:true}).count(),0);
+    const saved=await fetch(origin+"/api/settings/kinescope",{method:"POST",
+      headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},
+      body:JSON.stringify({token:"demo-provider-settings-test"})});
+    assert.ok(saved.ok);
     await waitFor(async()=>(await read("settings/kinescope")).configured,"provider configuration saved");
     await waitFor(async()=>(await read("workers")).every(w=>w.workspace_kinescope),"workers picked up provider settings");
-    await page.locator("#provider-settings").click();
-    assert.equal(await config.getByLabel("API-токен Kinescope").inputValue(),"");
-    await config.getByText("Токен задан.",{exact:false}).waitFor();
-    await config.getByRole("button",{name:"Отмена"}).click();
     assert.deepEqual(errors,[]);
-    console.log("Passed server creation and heartbeat, three source modes, catalog failure, stop control, WebM playback ("+duration+"s), seek, byte-identical download and search.");
+    console.log("Passed local worker heartbeat, hidden manual worker creation, three source modes, catalog failure, stop control, WebM playback ("+duration+"s), seek, byte-identical download and search.");
   } catch (err) {
     if(diagnostic) console.error(diagnostic);
     throw err;
