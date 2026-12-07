@@ -1,0 +1,23 @@
+name: pythongorb
+
+services:
+  coordinator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      LAB_BIND_HOST: "0.0.0.0"
+      LAB_DATA_DIR: "/data"
+      LAB_PORT: "8443"
+      LAB_PUBLIC_HOST: "${COORDINATOR_PUBLIC_HOST:-localhost}"
+      LAB_KINESCOPE_ONLY: "1"
+      LAB_PUBLIC_URL: "https://${COORDINATOR_PUBLIC_HOST:-localhost}:${COORDINATOR_PORT:-8443}"
+    ports:
+      - "${COORDINATOR_PORT:-8443}:8443"
+    volumes:
+      - coordinator-data:/data
+    restart: unless-stopped
+
+volumes:
+  coordinator-data:
+    name: pythongorb-coordinator-data

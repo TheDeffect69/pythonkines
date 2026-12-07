@@ -9,13 +9,13 @@ import unittest
 import urllib.error
 import urllib.request
 import uuid
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 import demo
 import server_fleet
+from storage import connect
 
 
 class ServerFleetTests(unittest.TestCase):
@@ -50,7 +50,7 @@ class ServerFleetTests(unittest.TestCase):
                 self.assertFalse(thread.is_alive())
                 self.assertFalse(failures, repr(failures))
 
-    def test_admin_adds_working_node_once_and_restarts_same_fleet(self):
+    def test_demo_rejects_manual_creation_and_restarts_saved_workers(self):
         with socket.socket() as first, socket.socket() as second:
             first.bind(("127.0.0.1", 0))
             second.bind(("127.0.0.1", 0))
@@ -81,24 +81,20 @@ class ServerFleetTests(unittest.TestCase):
             payload={"request_id":str(uuid.uuid4()), "threads":2}
             with self.start_demo(state,api_port,mock_port):
                 wait(lambda:len(api("workers"))==3)
-                for role in ("viewer","operator"):
+                for role, status in (("viewer",403),("operator",403),("admin",409)):
                     with self.assertRaises(urllib.error.HTTPError) as denied:
                         api("servers",payload,role)
-                    self.assertEqual(denied.exception.code,403)
+                    self.assertEqual(denied.exception.code,status)
                     denied.exception.close()
-                with ThreadPoolExecutor(2) as pool:
-                    results=list(pool.map(lambda _:api("servers",payload),range(2)))
-                self.assertEqual([r["id"] for r in results], ["worker-4","worker-4"])
-                with self.assertRaises(urllib.error.HTTPError) as conflict:
-                    api("servers",{**payload,"threads":3})
-                self.assertEqual(conflict.exception.code,409)
-                conflict.exception.close()
-                wait(lambda:api("servers",payload)["status"]=="online")
-                self.assertEqual(len(api("workers")),4)
-                jid=api("jobs",{"range":"[10,10]","worker_ids":["worker-4"]})["id"]
+                self.assertEqual({worker["id"] for worker in api("workers")},set(server_fleet.INITIAL_WORKERS))
+                jid=api("jobs",{"range":"[10,10]","worker_ids":["worker-2"]})["id"]
                 api(f"jobs/{jid}/start",{})
                 wait(lambda:api(f"jobs/{jid}")["status"]=="completed")
-                self.assertEqual(api(f"jobs/{jid}/items")[0]["worker_id"],"worker-4")
+                self.assertEqual(api(f"jobs/{jid}/items")[0]["worker_id"],"worker-2")
+            # A state directory from an earlier version can contain additional workers.
+            with closing(connect(state/"lab.sqlite")) as db, db:
+                db.execute("INSERT INTO local_fleet(worker_id,request_id,threads) VALUES(?,?,?)",
+                           ("worker-4",payload["request_id"],payload["threads"]))
             with patch.dict(os.environ,{"LAB_FLEET_STATE":str(state),"LAB_FLEET_SHARED_STORAGE":"0"}):
                 self.assertEqual(server_fleet.trusted_storage_root("worker-4"),state.resolve()/"worker-4")
                 self.assertIsNone(server_fleet.trusted_storage_root("worker-5"))
@@ -109,5 +105,5 @@ class ServerFleetTests(unittest.TestCase):
                     fleet=api("workers")
                     return len(fleet)==4 and all(w["last_heartbeat"]>=restarted for w in fleet)
                 wait(all_registered)
-                result=api("servers",payload)
-                self.assertEqual((result["id"],result["threads"],result["status"]),("worker-4",2,"online"))
+                restored = api("workers/worker-4")
+                self.assertEqual((restored["threads"],restored["online"]),(2,True))

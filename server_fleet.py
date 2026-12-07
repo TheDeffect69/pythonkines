@@ -5,7 +5,6 @@ import hmac
 import os
 import re
 import time
-import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -15,12 +14,6 @@ from storage import connect, initialize
 INITIAL_WORKERS = {"worker-1": 4, "worker-2": 8, "worker-3": 12}
 DEFAULT_STATE = Path(__file__).resolve().parent / ".lab"
 WORKER_NAME = re.compile(r"worker-[1-9][0-9]{0,17}")
-
-
-class FleetError(Exception):
-    def __init__(self, status, message):
-        super().__init__(message)
-        self.status = status
 
 
 @contextmanager
@@ -53,42 +46,6 @@ def setup_fleet(path):
         db.executemany("INSERT OR IGNORE INTO local_fleet(worker_id, threads) VALUES (?, ?)",
                        INITIAL_WORKERS.items())
         db.execute("UPDATE local_fleet SET phase='starting', started_at=NULL, error=NULL")
-
-
-def create_local_worker(db, data):
-    """Called inside the administrator API's write transaction."""
-    if not os.getenv("LAB_FLEET_KEY") or not os.getenv("LAB_FLEET_STATE"):
-        raise FleetError(409, "Локальный запуск доступен в режиме демо-стенда")
-    if not isinstance(data, dict) or data.keys() != {"request_id", "threads"}:
-        raise FleetError(400, "Укажите request_id и threads")
-    if type(data["threads"]) is not int or not 1 <= data["threads"] <= 512:
-        raise FleetError(400, "Число потоков должно быть целым от 1 до 512")
-    try:
-        request_id = str(uuid.UUID(data["request_id"]))
-    except (TypeError, ValueError, AttributeError):
-        raise FleetError(400, "request_id должен быть UUID") from None
-    saved = db.execute("SELECT worker_id,threads FROM local_fleet WHERE request_id=?", (request_id,)).fetchone()
-    if saved and saved["threads"] != data["threads"]:
-        raise FleetError(409, "Этот request_id уже использован для других параметров")
-    if saved:
-        wid = saved["worker_id"]
-    else:
-        number = db.execute("SELECT coalesce(max(CAST(substr(worker_id,8) AS INTEGER)), 0)+1 FROM local_fleet").fetchone()[0]
-        wid = f"worker-{number}"
-        while db.execute("SELECT 1 FROM workers WHERE id=?", (wid,)).fetchone():
-            number += 1
-            wid = f"worker-{number}"
-        db.execute("INSERT INTO local_fleet(worker_id, request_id, threads) VALUES(?,?,?)",
-                   (wid, request_id, data["threads"]))
-    state = db.execute("""SELECT f.phase,f.started_at,f.error,w.last_heartbeat FROM local_fleet f
-                       LEFT JOIN workers w ON w.id=f.worker_id WHERE f.worker_id=?""", (wid,)).fetchone()
-    status = state["phase"]
-    if status == "started":
-        status = "online" if (state["last_heartbeat"] or 0) >= state["started_at"] else "starting"
-    result = {"id":wid, "name":wid, "threads":data["threads"], "status":status, "created":not saved}
-    if state["error"]:
-        result["error"] = state["error"]
-    return result
 
 
 def list_specs(path):

@@ -1,21 +1,35 @@
 "use strict";
 
 const el = id => document.getElementById(id);
-const state = {token:"", role:"", tab:"jobs", jobs:[], workers:[], job:null, worker:null,
+const state = {token:"", role:"", kinescopeOnly:false, tab:"jobs", jobs:[], workers:[], job:null, worker:null,
   items:[], events:[], audit:[], offset:0, generation:0, busy:false, again:false};
 const limit = 50;
 const monitor = new LabMonitor();
 const gallery = {offset:0, pageSize:12, total:0, query:"", source:"", revision:0, selected:null};
 const newServers = new Map();
-let serverSubmission=null;
+let retryServerId=null;
 el("endpoint").textContent = location.host;
 const statusText = {
   created:"Создано", validating:"Проверка параметров", running:"В работе", pausing:"Переход на паузу",
   paused:"На паузе", stopping:"Останавливается", stopped:"Остановлено", completed:"Завершено",
   failed:"Ошибка", deleting:"Удаление", pending:"В ожидании", checking:"Проверяется", not_found:"Отсутствует",
-  found:"Найдено", download_queued:"В очереди", downloading:"Скачивается", skipped:"Пропущено",
+  found:"Найдено", download_queued:"В очереди", downloading:"Скачивается", assembling:"Сборка файла",
+  transferring:"Передача координатору", skipped:"Пропущено",
   forbidden:"Доступ закрыт", rate_limited:"Ограничение частоты", retry_wait:"Ожидает повтора",
   cancelled:"Отменено", online:"На связи", offline:"Не на связи", disabled:"Отключён"
+};
+const streamErrors = {
+  download_link_unavailable:"Доступна повторная проверка потока", stream_tools_unavailable:"На сервере нет браузера или FFmpeg",
+  stream_access_denied:"Плеер ограничил доступ", stream_not_found:"Поток записи не найден",
+  stream_encrypted:"Поток защищён", stream_dash_unsupported:"Эта запись использует DASH",
+  stream_live_unsupported:"Нужна завершённая запись", stream_player_timeout:"Плеер не ответил",
+  invalid_stream_playlist:"Плейлист повреждён или не поддерживается", invalid_stream_origin:"Адрес потока не поддерживается",
+  stream_segment_incomplete:"Фрагмент загрузился не полностью", stream_too_large:"Поток превышает допустимый размер",
+  stream_assembly_failed:"FFmpeg не смог собрать файл", stream_assembly_timeout:"Сборка заняла слишком много времени",
+  stream_incomplete_output:"Длительность или дорожки файла не прошли проверку",
+  stream_transfer_failed:"Не удалось передать файл координатору",
+  http_401:"Kinescope требует входа", http_403:"Kinescope отказал в доступе", http_404:"Источник потока недоступен",
+  http_429:"Достигнут лимит запросов Kinescope", source_connection:"Связь с источником прервалась"
 };
 const itemStatuses = ["pending","checking","not_found","found","download_queued","downloading","completed","skipped","forbidden","rate_limited","retry_wait","failed","cancelled"];
 const num = v => v == null || v === "" || !Number.isFinite(Number(v)) ? "—" : Number(v).toLocaleString("ru-RU",{maximumFractionDigits:2});
@@ -116,6 +130,7 @@ const workerPath = id => "/workers/"+encodeURIComponent(id);
 const blockLabel = c => c ? "#"+c.id+" · "+c.range_start+"…"+c.range_end : "—";
 const operate = () => ["operator","administrator"].includes(state.role);
 const admin = () => state.role === "administrator";
+const deployServers = () => admin() && state.kinescopeOnly;
 const query = () => {
   const params = new URLSearchParams();
   if (el("filter-id").value.trim()) params.set("external_id",el("filter-id").value.trim());
@@ -123,7 +138,9 @@ const query = () => {
   return params;
 };
 function selectTab(tab) {
+  if (tab==="audit" && state.tab!==tab) resetAudit();
   state.tab=tab; state.generation++;
+  showJobButtons();
   if (tab==="gallery") loadGallery();
   for (const n of document.querySelectorAll("[data-tab]")) {
     const active=n.dataset.tab===tab;
@@ -133,11 +150,15 @@ function selectTab(tab) {
   }
   refresh();
 }
+function showJobButtons() {
+  el("new-job").hidden=state.tab!=="jobs" || !operate();
+}
 function renderOverview() {
+  showJobButtons();
   const {jobs,workers}=state;
-  el("new-job").disabled=!operate(); el("new-job").hidden=!operate(); el("audit-tab").hidden=!admin();
-  el("add-server").hidden=!admin();
-  el("provider-settings").hidden=!admin();
+  el("new-job").disabled=!operate(); el("audit-tab").hidden=!admin();
+  el("add-server").hidden=!deployServers();
+  el("preview-server-form").hidden=!admin() || state.kinescopeOnly;
   renderServerFeedback();
   el("connect-panel").hidden=Boolean(state.token);
   el("updated").hidden=!state.token;
@@ -179,10 +200,12 @@ function chooseJob(job) {
   refresh();
 }
 function chooseWorker(worker) {
+  el("worker-charts").replaceChildren();
   state.worker=worker.id;
   state.generation++;
   renderOverview();
   renderWorker(worker);
+  refresh();
   el("worker-detail").scrollIntoView({block:"nearest"});
 }
 function renderNodeList(workers) {
@@ -206,32 +229,29 @@ function renderNodeList(workers) {
 }
 function renderServerFeedback() {
   const box=el("server-feedback");
-  box.hidden=!admin() || !newServers.size;
+  box.hidden=!deployServers() || !newServers.size;
   const rows=[];
   for (const record of newServers.values()) {
     const worker=state.workers.find(w=>w.id===record.id);
     let message;
     if (worker?.online) message="на связи · heartbeat "+time(worker.last_heartbeat);
-    else if (record.status==="failed") message=record.error||"создание завершилось ошибкой";
+    else if (record.status==="failed") message=record.detail||record.error||"установка завершилась ошибкой";
+    else if (["queued","installing","waiting"].includes(record.status)) message=record.detail||"выполняется Ansible-установка";
     else if (worker) message="нет связи · последний heartbeat "+time(worker.last_heartbeat);
-    else message=record.checkError||"ожидание регистрации и первого heartbeat";
-    rows.push(node("span",record.id+" — "+message));
+    else message="ожидание регистрации и первого heartbeat";
+    const row=node("div",null,"actions");
+    row.append(node("span",(record.name||record.id)+" · "+record.id+" — "+message));
+    if (state.kinescopeOnly && record.status==="failed") {
+      row.append(button("Повторить установку",()=>openServerSetup(record),"link"));
+    }
+    if (state.kinescopeOnly && ["online","failed"].includes(record.status)) {
+      row.append(button("Убрать из пула",()=>confirmAction("Убрать сервер "+record.name,
+        "Текущие блоки вернутся в очередь. Принятые координатором видео и история сохранятся.",
+        ()=>request("/servers/"+encodeURIComponent(record.id),"DELETE")),"danger"));
+    }
+    rows.push(row);
   }
   box.replaceChildren(...rows);
-}
-async function checkNewServers() {
-  if (!admin() || state.tab!=="workers") return;
-  const waiting=[...newServers.values()].filter(record=>record.status==="starting" &&
-    !state.workers.some(w=>w.id===record.id) && !record.pending);
-  await Promise.all(waiting.map(async record=>{
-    record.pending=true;
-    try {
-      const reply=await request("/servers","POST",record.payload);
-      record.status=reply.status;record.error=reply.error;record.checkError=null;
-    } catch(err) { record.checkError="не удалось проверить запуск: "+err.message; }
-    finally { record.pending=false; }
-  }));
-  renderServerFeedback();
 }
 function serverRequestId() {
   if (crypto.randomUUID) return crypto.randomUUID();
@@ -240,37 +260,70 @@ function serverRequestId() {
   const hex=Array.from(b,v=>v.toString(16).padStart(2,"0")).join("");
   return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join("-");
 }
+function updateServerAuth() {
+  const form=el("server-form"), key=form.elements.auth_type.value==="key";
+  el("server-password-field").hidden=key;
+  el("server-key-field").hidden=!key;
+  form.elements.password.disabled=key;
+  form.elements.password.required=state.kinescopeOnly&&!key;
+  form.elements.private_key.disabled=!key;
+  form.elements.private_key.required=state.kinescopeOnly&&key;
+}
+el("server-form").elements.auth_type.onchange=updateServerAuth;
 formAction("server-form",async form=>{
+  if (!deployServers()) return;
   const threads=Number(form.get("threads")), token=state.token;
-  if (!serverSubmission || serverSubmission.threads!==threads) serverSubmission={threads,request_id:serverRequestId()};
-  const payload=serverSubmission;
-  const reply=await request("/servers","POST",payload);
+  const payload={request_id:serverRequestId(),name:form.get("server_name").trim(),host:form.get("host").trim(),
+    port:Number(form.get("port")),user:form.get("user").trim(),auth_type:form.get("auth_type"),threads,
+    password:form.get("password")||"",private_key:form.get("private_key")||"",sudo_password:form.get("sudo_password")||""};
+  const route=retryServerId?"/servers/"+encodeURIComponent(retryServerId)+"/retry":"/servers";
+  const reply=await request(route,"POST",payload);
   if (state.token!==token) return;
-  newServers.set(reply.id,{...reply,payload});
-  serverSubmission=null; state.worker=reply.id;renderServerFeedback();
+  newServers.set(reply.id,reply);state.worker=reply.id;renderServerFeedback();
 });
-el("add-server").onclick=()=>openDialog("server-dialog");
-el("provider-settings").onclick=async()=>{
-  const status=el("provider-status");
-  status.textContent="Загружаем настройки…";
-  openDialog("provider-dialog");
-  try {
-    const config=await request("/settings/kinescope");
-    status.textContent=config.configured?"Токен задан. Чтобы заменить его, введите новый.":"Введите токен рабочего пространства Kinescope.";
-  } catch(err) { status.textContent=err.message; }
-};
-el("provider-dialog").addEventListener("close",()=>el("provider-form").reset());
-formAction("provider-form",async form=>{
-  await request("/settings/kinescope","POST",{token:form.get("provider_token").trim()});
-});
-
+function openServerSetup(record=null){
+  if (!admin() || (record && !deployServers())) return;
+  const preview=!state.kinescopeOnly;
+  const form=el("server-form"), remote=el("remote-server-fields");
+  retryServerId=record?.id??null;
+  form.reset();form.elements.threads.value=4;
+  remote.hidden=false;
+  const help=el("remote-server-help");
+  help.hidden=false;
+  help.textContent=preview?"Предпросмотр. Установка доступна через Docker-координатор."
+    :"Пароль или ключ используются только во время Ansible-установки и не сохраняются.";
+  el("server-title").textContent=record?"Повторить установку агента":"Установить агент на Ubuntu 24.04 LTS";
+  el("server-submit").textContent="Установить через Ansible";
+  el("server-submit").disabled=preview;
+  form.elements.host.readOnly=form.elements.port.readOnly=Boolean(record);
+  if (record) {
+    form.elements.server_name.value=record.name;
+    form.elements.host.value=record.host;
+    form.elements.port.value=record.port;
+    form.elements.user.value=record.ssh_user;
+    form.elements.auth_type.value=record.auth_type;
+    form.elements.threads.value=record.threads;
+  }
+  updateServerAuth();openDialog("server-dialog");
+}
+el("add-server").onclick=()=>openServerSetup();
+el("preview-server-form").onclick=()=>openServerSetup();
+el("server-dialog").addEventListener("close",()=>el("server-form").reset());
 function renderGallery(items) {
   const list=el("gallery-list");
+  previewObserver.disconnect();
   list.replaceChildren(...items.map(item=>{
     const card=node("article",null,"gallery-item"), title=item.title||"Видео "+item.id;
-    card.append(node("h3",title),node("p",[size(item.size),item.worker_id].filter(Boolean).join(" · "),"hint"));
+    const preview=node("div",null,"gallery-preview");
+    preview.append(node("span","Кадр пока недоступен"));
+    card.append(preview);
+    card.append(node("h3",title),node("p",[item.external_id!=null?"ID "+item.external_id:"",
+      item.height?item.height+"p":"",item.duration_ms?duration(item.duration_ms/1000):"",
+      size(item.size),item.worker_id].filter(Boolean).join(" · "),"hint"));
     const actions=node("div",null,"actions");
     if (item.available) {
+      preview.dataset.file=String(item.id);
+      previewObserver.observe(preview);
       actions.append(button("Смотреть",()=>openVideo(item),"primary"),
         button("Скачать",()=>downloadVideo(item)));
     } else actions.append(pill("Файл недоступен"));
@@ -283,6 +336,39 @@ function renderGallery(items) {
   el("gallery-pager").hidden=!items.length;
   el("gallery-prev").disabled=gallery.offset===0;
   el("gallery-next").disabled=last>=gallery.total;
+}
+let previewQueue=Promise.resolve();
+const previewObserver=new IntersectionObserver(entries=>{
+  for (const {target,isIntersecting} of entries){
+    if (!isIntersecting) continue;
+    previewObserver.unobserve(target);
+    previewQueue=previewQueue.then(()=>state.tab==="gallery" && target.isConnected && loadVideoPreview(target));
+  }
+});
+async function loadVideoPreview(target){
+  const video=node("video");
+  try {
+    video.muted=true;
+    video.preload="auto";
+    const url=await videoURL({id:target.dataset.file});
+    await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>reject(new Error("preview_timeout")),5000);
+      video.onloadeddata=()=>{clearTimeout(timer);resolve();};
+      video.onerror=()=>{clearTimeout(timer);reject(new Error("preview_unavailable"));};
+      video.src=url;
+      video.load();
+    });
+    if(!target.isConnected || !video.videoWidth || !video.videoHeight) return;
+    const frame=node("canvas");
+    frame.width=Math.min(360,video.videoWidth);
+    frame.height=Math.max(1,Math.round(frame.width*video.videoHeight/video.videoWidth));
+    frame.getContext("2d").drawImage(video,0,0,frame.width,frame.height);
+    target.replaceChildren(frame);
+  } catch {
+    // Placeholder stays visible if this browser cannot decode a frame.
+  } finally {
+    video.removeAttribute("src");video.load();
+  }
 }
 async function loadGallery() {
   const revision=++gallery.revision;
@@ -395,8 +481,23 @@ function renderJob(j) {
   else el("job-percent").textContent = count===0 && j.status==="completed"?"Проект пуст":count > 0 ? num(progress.value) + " %" : num(j.processed) + " ID";
   const active=state.workers.filter(w=>w.online && w.current_chunk?.job_id===j.id);
   const sum=k=>active.reduce((total,w)=>total+(Number(w.metrics?.[k])||0),0);
+  const streaming=j.source_mode==="kinescope_download";
+  const stream=streaming?active.find(w=>w.metrics?.active_items?.length):null;
+  const current=stream?.metrics.active_items[0];
+  const streamStage=current?(current.status==="checking"?"Определение потока":statusText[current.status]||current.status):
+    j.waiting_for_stream_worker?"Ожидает сервер с поддержкой потокового скачивания":null;
+  el("job-progress-label").textContent=streaming?"Скачивание видео":"Обработка диапазона";
+  const stage=el("job-stream-stage"), stageText=streamStage||"";
+  stage.hidden=!stageText;
+  if (stage.textContent!==stageText) stage.textContent=stageText;
+  if (current?.segments_total && current.status==="downloading") {
+    progress.value=100*current.segments_done/current.segments_total;
+    el("job-percent").textContent=num(progress.value)+" % фрагментов";
+  }
   facts("job-facts",[
-    ["Источник",({kinescope_project:"Проект Kinescope",kinescope_range:"Диапазон Kinescope"})[j.source_mode]||"Диапазон стенда"],
+    ["Источник",({kinescope_project:"Проект Kinescope",kinescope_range:"Диапазон Kinescope",kinescope_scan:"Поиск по ID Kinescope",kinescope_download:"Скачивание из ленты"})[j.source_mode]||"Диапазон стенда"],
+    ...(current?[["Рабочий сервер",stream.name||stream.id],["Получено от Kinescope",size(current.bytes)],
+      ...(current.segments_total?[["Фрагменты",num(current.segments_done)+" / "+num(current.segments_total)]]:[])]:[]),
     ...(j.project_id?[["ID проекта",j.project_id]]:[]),
     ["Прогресс",count==null?num(j.processed)+" ID":num(j.processed)+" / "+num(count)+(count>0?" ("+num(100*j.processed/count)+" %)":"")],
     ["Найдено",num(j.found)],["Загружено файлов",num(j.downloaded)],["Ошибки",num(j.errors)],
@@ -415,7 +516,9 @@ function renderJob(j) {
   const actions=el("job-actions"); actions.replaceChildren();
   if (!operate()) return;
   for (const [action,label,states] of [
-    ["start","Запустить",["created"]],["pause","Мягкая пауза",["running"]],["resume","Продолжить",["paused"]],
+    ["start","Запустить",["created"]],["pause","Мягкая пауза",["running"]],
+    ["resume","Продолжить",j.source_mode==="kinescope_scan" || (streaming && j.processed===0)
+      ?["paused","stopped"]:["paused"]],
     ["stop","Остановить",["created","validating","running","paused","pausing"]],["retry","Повторить ошибки",["stopped","paused","completed","failed"]]
   ]) {
     if (!states.includes(j.status) || (action==="retry" && !j.errors)) continue;
@@ -435,7 +538,7 @@ function renderItems() {
   const headers=states?["ID","Статус","Сервер","Блок","Попытка","Время"]:["ID","Статус","Материал","Сервер","Размер","Диагностика"];
   table("items-list",headers,state.items.map(i=>({cells:[
     button(i.source_video_id?i.source_video_id+" · № "+i.external_id:String(i.external_id),()=>showHistory(state.job,i.external_id),"link"),pill(i.status),...(states?
-      [i.worker_id,i.chunk_id,i.attempt,time(i.ts)]:[i.metadata?.title,i.worker_id,size(i.file?.size??i.file?.size_bytes??i.metadata?.size),i.error||"—"])]})),
+      [i.worker_id,i.chunk_id,i.attempt,time(i.ts)]:[i.metadata?.title,i.worker_id,size(i.file?.size??i.file?.size_bytes??i.metadata?.size),streamErrors[i.error]||i.error||"—"])]})),
     "Записей с такими параметрами пока нет.");
   el("export").hidden=states;
   el("page").textContent="Страница "+(1+Math.floor(state.offset/limit));
@@ -474,12 +577,45 @@ const metricLabels = {
   network_rx_bytes:"Входящий трафик, Б",network_tx_bytes:"Исходящий трафик, Б",open_files:"Открытые файлы",
   active_connections:"Активные соединения",active_items:"Активные материалы",avg_check_seconds:"Средняя проверка, с",avg_download_seconds:"Средняя загрузка, с"
 };
+el("metric-window").onchange=()=>{state.generation++;refresh();};
+function drawWorkerCharts(samples,worker,seconds) {
+  const end=Date.now()/1000, start=end-seconds;
+  const data=samples.filter(s=>s.ts>=start && s.ts<=end).reverse();
+  const series=[
+    ["CPU","%",m=>m.cpu_percent],["RAM","%",m=>m.ram_total_bytes>0?100*m.ram_used_bytes/m.ram_total_bytes:null],
+    ["Обработка","ID/с",m=>m.processed_per_second],["Загрузка","МиБ/с",m=>m.download_bytes_per_second==null?null:m.download_bytes_per_second/1048576]
+  ];
+  el("worker-charts").replaceChildren(...series.map(([label,unit,read])=>{
+    const panel=node("div"), points=data.map(s=>({ts:s.ts,v:read(s.metrics)}));
+    const valid=points.filter(p=>Number.isFinite(p.v));
+    panel.append(node("strong",label+" · "+unit));
+    if (!valid.length) {panel.append(node("p","Нет измерений за выбранный период"));return panel;}
+    const max=unit==="%"?100:Math.max(1,...valid.map(p=>p.v));
+    const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
+    svg.setAttribute("viewBox","0 0 300 76");svg.setAttribute("role","img");
+    svg.setAttribute("aria-label",label+" за "+seconds/60+" минут");
+    const path=document.createElementNS(svg.namespaceURI,"path");
+    let previous=null,commands=[];
+    for(const p of points) {
+      if (!Number.isFinite(p.v)) {previous=null;continue;}
+      const x=(p.ts-start)/seconds*298+1,y=73-70*Math.min(1,Math.max(0,p.v/max));
+      const gap=previous===null || p.ts-previous>worker.heartbeat_interval_seconds*2;
+      commands.push((gap?"M":"L")+x+" "+y);
+      if(gap) commands.push("l0.1 0");
+      previous=p.ts;
+    }
+    path.setAttribute("d",commands.join(" "));svg.append(path);
+    panel.append(svg,node("small","Шкала 0–"+num(max)+" "+unit+" · последнее: "+num(valid.at(-1).v)+" "+unit));
+    return panel;
+  }));
+}
 function renderWorker(w) {
   el("worker-detail").hidden=!w;
   renderService(w);
   if (!w) return;
   el("worker-title").textContent=w.name||w.id;
   facts("worker-facts",[["ID",w.id],["Адрес",w.host||w.address],["Версия агента",w.version],
+    ["Потоковое скачивание",w.stream_download?"Доступно":"Недоступно"],
     ["Последняя связь",time(w.last_heartbeat)],["Текущий блок",blockLabel(w.current_chunk)],["Потоки",num(w.thread_override??w.threads)]]);
   const metrics=w.metrics||{};
   const display=Object.entries(metrics).map(([key,value])=>{
@@ -548,9 +684,16 @@ async function refresh() {
   state.busy=true;
   const generation=state.generation;
   try {
-    const [jobs,workers]=await Promise.all([request("/jobs"),request("/workers")]);
+    const requests=[request("/jobs"),request("/workers")];
+    if (deployServers()) requests.push(request("/servers"));
+    const [jobs,workers,deployments=[]]=await Promise.all(requests);
     if (generation!==state.generation) return;
     state.jobs=jobs;state.workers=workers;
+    if (state.kinescopeOnly) {
+      const active=new Set(deployments.map(record=>record.id));
+      for (const id of newServers.keys()) if (!active.has(id)) newServers.delete(id);
+      for (const record of deployments) newServers.set(record.id,record);
+    }
     if (!jobs.some(j=>j.id===state.job)) {state.job=jobs[0]?.id??null;state.offset=0;}
     if (!workers.some(w=>w.id===state.worker)) state.worker=workers[0]?.id??null;
     renderOverview();
@@ -563,14 +706,29 @@ async function refresh() {
         if (generation!==state.generation) return;
         state.items=items;state.events=events;renderItems();renderEvents("events-list",events,el("filter-event").value);
       }
+    } else if (state.tab==="feed") {
+      await refreshFeed(generation);
     } else if (state.tab==="workers") {
-      renderWorker(workers.find(w=>w.id===state.worker));
-      await checkNewServers();
+      const worker=workers.find(w=>w.id===state.worker);
+      renderWorker(worker);
+      if(worker){
+        const seconds=Number(el("metric-window").value);
+        const samples=await request(workerPath(worker.id)+"/metrics?seconds="+seconds+"&limit=5000");
+        if(generation!==state.generation) return;
+        drawWorkerCharts(samples,worker,seconds);
+      }
     }
     else if (state.tab==="audit" && admin()) {
-      const audit=await request("/audit");
+      const size=Number(el("audit-size").value);
+      const params=new URLSearchParams({q:el("audit-search").value.trim(),offset:auditPage*size,limit:size+1});
+      if (auditAnchor!==null) params.set("anchor",auditAnchor);
+      const audit=await request("/audit?"+params);
       if (generation!==state.generation) return;
-      state.audit=audit; renderEvents("audit-list",audit,el("audit-search").value);
+      if (auditAnchor===null) auditAnchor=audit[0]?.id??0;
+      state.audit=audit.slice(0,size); renderEvents("audit-list",state.audit,"");
+      el("audit-page").textContent="Страница "+(auditPage+1);
+      el("audit-prev").disabled=auditPage===0;
+      el("audit-next").disabled=audit.length<=size;
     }
     el("updated").textContent="Обновлено "+new Date().toLocaleTimeString("ru-RU");
     el("connection").textContent=({viewer:"Наблюдатель",operator:"Оператор",administrator:"Администратор"})[state.role]||"На связи";
@@ -584,13 +742,14 @@ async function refresh() {
 }
 function logout() {
   state.generation++;
+  resetFeed();
   gallery.revision++;gallery.query="";gallery.offset=0;gallery.selected=null;el("gallery-search").value="";
   gallery.source="";el("gallery-source").replaceChildren(new Option("Все видео",""));
   el("gallery-list").replaceChildren();el("gallery-status").textContent="";el("gallery-pager").hidden=true;
   if (el("video-dialog").open) el("video-dialog").close();
-  newServers.clear();serverSubmission=null;
+  newServers.clear();
   serviceInfo.clear();
-  Object.assign(state,{token:"",role:"",jobs:[],workers:[],items:[],events:[],audit:[],job:null,worker:null,offset:0});
+  Object.assign(state,{token:"",role:"",kinescopeOnly:false,jobs:[],workers:[],items:[],events:[],audit:[],job:null,worker:null,offset:0});
   el("connection").textContent="Гостевой режим";el("connection").dataset.state="guest";el("session-button").textContent="Войти";
   el("updated").textContent="Данные координатора";
   el("auth-form").reset();el("job-form").reset();el("filter-id").value="";el("filter-status").value="";
@@ -623,7 +782,10 @@ function settings(title,path,specs,workerIds,job) {
       return;
     }
     el("settings-dialog").close();
-    confirmAction("Удалить задание №"+job.id+"?", "«"+job.name+"». Будут удалены результаты задания и скачанные для него файлы ("+num(job.downloaded)+"). Восстановить их из диспетчера нельзя.",async()=>{
+    const effect=job.linked_downloads
+      ?"Будут удалены результаты поиска, связанные задания на скачивание ("+num(job.linked_downloads)+") и их файлы."
+      :"Будут удалены результаты задания и скачанные для него файлы ("+num(job.downloaded)+").";
+    confirmAction("Удалить задание №"+job.id+"?", "«"+job.name+"». "+effect,async()=>{
       await request(path,"DELETE");
       state.generation++; state.offset=0;
       if (state.job===job.id) state.job=null;
@@ -654,76 +816,145 @@ function confirmAction(title, text, fn) {
 formAction("auth-form",async form=>{
   const token=form.get("token").trim();
   const me=await request("/me","GET",undefined,token);
-  state.generation++;state.token=token;state.role=me.role;
+  state.generation++;state.token=token;state.role=me.role;state.kinescopeOnly=me.kinescope_only===true;
+  rangeSummary();
   if (state.tab==="gallery") loadGallery();
   el("auth-form").reset();el("session-button").textContent="Выйти";
 });
 formAction("job-form",async form=>{
-  const data=Object.fromEntries(form);
-  if (data.source_mode!=="range") {
-    data.project_id=data.project_id.trim();
-    if (!data.project_id) throw new Error("Введите ID проекта Kinescope.");
-  }
-  if (data.source_mode==="kinescope_range") {
-    const value=data.range.trim(), bounded=/^\[\s*(\d+)\s*,\s*(\d+)\s*\]$/.exec(value);
-    if (!/^\d+$/.test(value) && (!bounded || BigInt(bounded[1])>BigInt(bounded[2]))) {
-      throw new Error("Укажите конечный диапазон [A,B] с A ≤ B или верхнюю границу B.");
+  if (form.get("job_type")==="download") {
+    const selectedWorker=form.get("download_worker");
+    const payload={worker_ids:selectedWorker?[selectedWorker]:[]};
+    if (form.get("download_scope")==="all") {
+      payload.all=true;
+    } else {
+      if (!jobDownloadSelection.size) throw new Error("Добавьте хотя бы одно видео в список.");
+      payload.items=[...jobDownloadSelection.values()].map(({item})=>item);
     }
+    const result=await request("/feed/downloads","POST",payload);
+    if (!result.job_ids.length) throw new Error("В ленте нет новых видео для скачивания.");
+    state.job=result.job_ids[0];state.offset=0;selectTab("jobs");
+    return;
   }
+  const data=Object.fromEntries(form);
+  delete data.job_type;
+  data.source_mode="kinescope_scan";
+  if (!rangeSummary()) throw new Error("Проверьте границы диапазона.");
+  data.range="["+data.range_start+","+data.range_end+"]";
+  delete data.range_start;
+  delete data.range_end;
   if (!data.name.trim()) delete data.name;
   for (const key of ["max_items","max_seconds","stop_on_consecutive_missing","check_rps","download_rps"]) data[key]=data[key]===""?null:Number(data[key]);
   for (const key of ["threads","rate_limit","chunk_size","max_retries","request_timeout_seconds","min_free_space_gb"]) data[key]=Number(data[key]);
   data.worker_ids=form.getAll("worker_ids");if (!data.worker_ids.length) delete data.worker_ids;
   const created=await request("/jobs","POST",data);
+  await request(jobPath(created.id)+"/start","POST",{});
   state.job=created.id;state.offset=0;selectTab("jobs");
 });
 el("session-button").onclick=()=>state.token?logout():openDialog("auth-dialog");
 el("connect-panel").onclick=()=>openDialog("auth-dialog");
 el("all-workers").onclick=()=>selectTab("workers");
-function updateSourceForm() {
-  const fields=el("job-form").elements, mode=fields.source_mode.value;
-  el("project-field").hidden=mode==="range";
-  fields.project_id.disabled=mode==="range"; fields.project_id.required=mode!=="range";
-  el("range-field").hidden=mode==="kinescope_project";
-  fields.range.disabled=mode==="kinescope_project"; fields.range.required=mode==="kinescope_range";
-  el("range-field").querySelector(".hint").textContent=mode==="kinescope_range"?
-    "Числовые ID проекта. Укажите обе границы [A,B] или верхнюю границу B для диапазона от нуля.":
-    "[A,B] — обе границы включительно. A — от 0 до A. [A,] — от A без верхней границы. Пустое поле — от 0 без верхней границы.";
+function rangeSummary() {
+  const {range_start:first,range_end:last}=el("job-form").elements;
+  const valid=value=>/^[0-9]{1,19}$/.test(value) && BigInt(value)<=9223372036854775806n;
+  const ordered=valid(first.value) && valid(last.value) && BigInt(first.value)<=BigInt(last.value);
+  first.setCustomValidity(first.value && !valid(first.value)?"Введите допустимый целый ID.":"");
+  last.setCustomValidity(last.value && !ordered?"Проверьте конечный ID и порядок границ.":"");
+  el("range-summary").textContent=ordered?"Адресов в диапазоне: "+(BigInt(last.value)-BigInt(first.value)+1n).toLocaleString("ru-RU"):"Введите обе границы включительно.";
+  return ordered;
 }
-el("job-form").elements.source_mode.onchange=updateSourceForm;
-const projectChoice=el("project-choice"), projectInput=el("job-form").elements.project_id;
-projectChoice.onchange=()=>{projectInput.value=projectChoice.value;};
-projectInput.oninput=()=>{projectChoice.value=projectInput.value;};
-el("load-projects").onclick=async()=>{
-  const button=el("load-projects"), message=el("project-message"), generation=state.generation;
-  button.disabled=true;
-  message.textContent="Загружаем проекты…";
-  el("project-choice-field").hidden=true;
-  try {
-    const projects=await request("/kinescope/projects");
-    if (generation!==state.generation) return;
-    projectChoice.replaceChildren(new Option("Выберите проект",""),
-      ...projects.map(project=>new Option(project.name+" · "+project.id,project.id)));
-    el("project-choice-field").hidden=!projects.length;
-    message.textContent=projects.length?"":"Для этой рабочей зоны список проектов пуст.";
-    if (projects.length===1) {
-      projectChoice.selectedIndex=1;
-      projectInput.value=projectChoice.value;
-    } else {
-      projectInput.value="";
-    }
-  } catch (error) {
-    if (generation===state.generation) message.textContent=error.message;
-  } finally { button.disabled=false; }
+el("range-field").oninput=rangeSummary;
+const jobDownloadSelection=new Map();
+function renderJobDownloadSelection(){
+  const list=el("job-selected-videos"), picker=el("job-form").elements.download_item;
+  list.hidden=!jobDownloadSelection.size;
+  list.replaceChildren(...[...jobDownloadSelection].map(([key,{label}])=>{
+    const row=node("li");
+    const remove=button("Убрать",()=>{
+      jobDownloadSelection.delete(key);
+      renderJobDownloadSelection();
+      loadJobDownloads();
+      picker.focus();
+    });
+    remove.setAttribute("aria-label","Убрать видео "+label);
+    row.append(node("span",label),remove);
+    return row;
+  }));
+}
+el("job-form").elements.download_item.onchange=event=>{
+  const picker=event.currentTarget, option=picker.selectedOptions[0];
+  if (!option?.value) return;
+  picker.value="";
+  if (jobDownloadSelection.has(option.value)) return;
+  if (jobDownloadSelection.size>=100) {
+    el("download-choices-status").textContent="За один раз можно выбрать до 100 видео.";
+    return;
+  }
+  const [jobId,externalId]=option.value.split("/");
+  jobDownloadSelection.set(option.value,{item:{job_id:Number(jobId),external_id:externalId},label:option.text});
+  option.remove();
+  renderJobDownloadSelection();
 };
+let downloadLookup=0, downloadTimer;
+function loadJobDownloads(){
+  const revision=++downloadLookup;
+  clearTimeout(downloadTimer);
+  const fields=el("job-form").elements;
+  if (!el("job-dialog").open || fields.job_type.value!=="download") return;
+  const specific=fields.download_scope.value==="selected", select=fields.download_item;
+  const params=new URLSearchParams({unqueued:"1",limit:specific?"50":"1"});
+  if (specific) params.set("q",fields.download_query.value.trim());
+  const status=el("download-choices-status");
+  status.textContent="Загружаем список видео…";
+  select.replaceChildren(new Option("Выберите видео",""));
+  downloadTimer=setTimeout(async()=>{
+    try {
+      const result=await request("/feed?"+params);
+      if (revision!==downloadLookup || !el("job-dialog").open) return;
+      if (specific) {
+        for (const item of result.items) {
+          const value=item.job_id+"/"+item.external_id;
+          if (!jobDownloadSelection.has(value)) {
+            select.add(new Option([item.external_id,item.title,"#"+item.job_id].filter(Boolean).join(" · "),value));
+          }
+        }
+      }
+      status.textContent=result.total
+        ?(specific && result.total>result.items.length?"Уточните поиск по ID или названию.":"Готово к постановке в очередь: "+num(result.total))
+        :"Нет находок без задания на скачивание.";
+    } catch(error) {
+      if (revision===downloadLookup && el("job-dialog").open) status.textContent=error.message;
+    }
+  },specific?200:0);
+}
+function updateJobMode(){
+  const fields=el("job-form").elements;
+  const download=fields.job_type.value==="download";
+  const specific=download && fields.download_scope.value==="selected";
+  const scanFields=el("scan-fields"), downloadFields=el("download-fields"), choices=el("download-item-fields");
+  scanFields.disabled=scanFields.hidden=download;
+  downloadFields.disabled=downloadFields.hidden=!download;
+  choices.disabled=choices.hidden=!specific;
+  el("job-submit").textContent=download?"Создать задание на скачивание":"Начать парсинг";
+  loadJobDownloads();
+}
+el("job-form").elements.job_type.onchange=updateJobMode;
+el("job-form").elements.download_scope.onchange=updateJobMode;
+el("job-form").elements.download_query.oninput=loadJobDownloads;
 el("new-job").onclick=()=>{
-  el("project-choice-field").hidden=true;
-  projectChoice.replaceChildren();
-  el("project-message").textContent="";
-  const select=el("job-form").elements.worker_ids;
-  select.replaceChildren(...state.workers.map(w=>new Option(w.name||w.id,w.id)));
-  updateSourceForm();
+  const fields=el("job-form").elements;
+  fields.job_type.value="scan";
+  fields.download_scope.value="all";
+  fields.download_query.value="";
+  jobDownloadSelection.clear();
+  renderJobDownloadSelection();
+  fields.worker_ids.replaceChildren(...state.workers.map(w=>new Option(w.name||w.id,w.id)));
+  fields.download_worker.replaceChildren(new Option("Все доступные серверы",""),
+    ...state.workers.filter(w=>w.enabled && w.stream_download).map(w=>
+      new Option((w.name||w.id)+(w.online?"":" · нет связи"),w.id)));
+  rangeSummary();
   openDialog("job-dialog");
+  updateJobMode();
 };
 for (const b of document.querySelectorAll("[data-close]")) b.onclick=()=>b.closest("dialog").close();
 for (const b of document.querySelectorAll("[data-tab]")) b.onclick=()=>selectTab(b.dataset.tab);
@@ -735,7 +966,110 @@ el("filter-id").oninput=()=>{clearTimeout(delay);delay=setTimeout(()=>page(0),25
 el("filter-status").onchange=()=>page(0);
 el("items-mode").onchange=()=>page(0);
 el("filter-event").oninput=()=>renderEvents("events-list",state.events,el("filter-event").value);
-el("audit-search").oninput=()=>renderEvents("audit-list",state.audit,el("audit-search").value);
+const feed={offset:0,size:25,total:0,selected:new Map(),sending:false};
+function resetFeed(){
+  feed.offset=0;feed.total=0;feed.selected.clear();
+  el("feed-search").value="";
+  el("feed-job").replaceChildren(new Option("Все задания",""));
+  el("feed-list").replaceChildren();
+}
+function feedControls(){
+  const count=feed.selected.size;
+  el("feed-download").disabled=!operate() || !count || feed.sending;
+  el("feed-download").textContent="Создать задание на скачивание"+(count?" ("+count+")":"");
+  el("feed-prev").disabled=feed.offset===0;
+  el("feed-next").disabled=feed.offset+feed.size>=feed.total;
+}
+async function refreshFeed(generation){
+  const job=el("feed-job").value;
+  const params=new URLSearchParams({q:el("feed-search").value.trim(),offset:feed.offset,limit:feed.size});
+  if(job) params.set("job_id",job);
+  const result=await request("/feed?"+params);
+  if(generation!==state.generation) return;
+  el("feed-job").replaceChildren(new Option("Все задания",""),...result.jobs.map(j=>new Option("#"+j.id+" · "+j.name,j.id)));
+  el("feed-job").value=result.jobs.some(j=>String(j.id)===job)?job:"";
+  feed.total=result.total;
+  if((job && !el("feed-job").value) || (feed.offset && feed.offset>=feed.total)){
+    feedNavigate(0);
+    return;
+  }
+  table("feed-list",["Выбор","Видео","Задание","Обнаружено","Скачивание"],result.items.map(item=>{
+    const key=item.job_id+"/"+item.external_id;
+    const selectable=operate() && item.download_state==="found";
+    if(!selectable) feed.selected.delete(key);
+    const checkbox=node("input");
+    checkbox.type="checkbox";checkbox.disabled=!selectable;checkbox.checked=feed.selected.has(key);
+    checkbox.setAttribute("aria-label","Выбрать видео "+item.external_id);
+    checkbox.onchange=()=>{
+      if(checkbox.checked && feed.selected.size>=100) {
+        checkbox.checked=false;
+        el("feed-status").textContent="За один раз можно выбрать до 100 видео.";
+        return;
+      }
+      if(checkbox.checked) feed.selected.set(key,{job_id:item.job_id,external_id:item.external_id});
+      else feed.selected.delete(key);
+      feedControls();
+    };
+    const link=node("a",item.title?item.external_id+" · "+item.title:item.external_id);
+    link.href=item.source_url||"https://kinescope.io/"+item.external_id;link.target="_blank";link.rel="noopener noreferrer";
+    const labels={ready:"Готово",unavailable:"Поток недоступен",failed:"Ошибка загрузки",stopped:"Остановлено",
+      paused:"На паузе",running:"В работе",queued:"В очереди"};
+    const finished=["unavailable","failed","stopped"].includes(item.download_state);
+    const status=(finished && streamErrors[item.download_error])||labels[item.download_state]||"Можно проверить поток";
+    const actions=node("div",null,"actions");
+    actions.append(node("span",status));
+    if (item.download_job_id!=null) {
+      actions.append(button("Задание №"+item.download_job_id,()=>{
+        state.job=item.download_job_id;state.offset=0;selectTab("jobs");
+      },"link"));
+    }
+    if (operate() && finished && item.download_can_retry) {
+      actions.append(button(item.download_state==="stopped"?"Продолжить скачивание":"Проверить поток снова",()=>run(async()=>{
+        await request("/feed/downloads","POST",{retry:true,items:[{job_id:item.job_id,external_id:item.external_id}]});
+      }),"link"));
+    }
+    if (item.download_state==="ready") actions.append(button("В галерею",()=>{
+      gallery.source="job_id:"+item.download_job_id;
+      gallery.query="";gallery.offset=0;el("gallery-search").value="";
+      selectTab("gallery");
+    },"link"));
+    return {cells:[checkbox,link,"#"+item.job_id,time(item.ts),actions]};
+  }),"Подходящих находок пока нет.");
+  el("feed-count").textContent="Страница "+(Math.floor(feed.offset/feed.size)+1)+" · найдено "+num(feed.total);
+  feedControls();
+}
+function feedNavigate(offset){
+  feed.offset=offset;state.generation++;refresh();
+}
+el("feed-search").oninput=()=>feedNavigate(0);
+el("feed-job").onchange=()=>feedNavigate(0);
+el("feed-prev").onclick=()=>feedNavigate(Math.max(0,feed.offset-feed.size));
+el("feed-next").onclick=()=>feedNavigate(feed.offset+feed.size);
+el("feed-download").onclick=async()=>{
+  const selection=[...feed.selected];
+  feed.sending=true;feedControls();
+  try {
+    const reply=await request("/feed/downloads","POST",{items:selection.map(([,item])=>item)});
+    for (const [key] of selection) feed.selected.delete(key);
+    el("feed-status").textContent=reply.job_ids.length===1
+      ?"Задание №"+reply.job_ids[0]+" поставлено в очередь."
+      :"Заданий на скачивание в очереди: "+reply.job_ids.length;
+    state.generation++;refresh();
+  } catch(error) {
+    el("feed-status").textContent=error.message;
+  } finally {feed.sending=false;feedControls();}
+};
+
+let auditPage=0,auditAnchor=null;
+function resetAudit(){auditPage=0;auditAnchor=null;}
+function auditChange(delta){
+  if (delta===0) resetAudit(); else auditPage=Math.max(0,auditPage+delta);
+  state.generation++;el("audit-prev").disabled=el("audit-next").disabled=true;refresh();
+}
+el("audit-search").oninput=()=>auditChange(0);
+el("audit-size").onchange=()=>auditChange(0);
+el("audit-prev").onclick=()=>auditChange(-1);
+el("audit-next").onclick=()=>auditChange(1);
 el("prev").onclick=()=>page(Math.max(0,state.offset-limit)); el("next").onclick=()=>page(state.offset+limit);
 el("export").onclick=()=>run(async()=>{
   const params=query();params.set("format","csv");
