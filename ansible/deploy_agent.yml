@@ -40,41 +40,28 @@
       loop:
         - {path: "{{ agent_root }}", owner: root, group: root, mode: "0755"}
         - {path: "{{ agent_root }}/config", owner: "10001", group: "10001", mode: "0700"}
-        - {path: "{{ agent_root }}/migrations", owner: root, group: root, mode: "0755"}
         - {path: "{{ agent_data }}", owner: "10001", group: "10001", mode: "0700"}
 
-    - name: Copy agent Python sources
-      ansible.builtin.copy:
-        src: "{{ playbook_dir }}/../{{ item }}"
-        dest: "{{ agent_root }}/{{ item }}"
+    - name: Install agent container definition
+      ansible.builtin.template:
+        src: docker-compose.agent.yml.j2
+        dest: "{{ agent_root }}/docker-compose.yml"
         owner: root
         group: root
         mode: "0644"
+
+    - name: Remove legacy per-host build context
+      ansible.builtin.file:
+        path: "{{ agent_root }}/{{ item }}"
+        state: absent
       loop:
+        - Dockerfile
         - agent.py
         - stream_download.py
         - provider_settings.py
         - server_fleet.py
         - storage.py
-
-    - name: Copy database migrations needed by imported modules
-      ansible.builtin.copy:
-        src: "{{ playbook_dir }}/../migrations/"
-        dest: "{{ agent_root }}/migrations/"
-        owner: root
-        group: root
-        mode: preserve
-
-    - name: Install agent container definition
-      ansible.builtin.template:
-        src: "{{ item.src }}"
-        dest: "{{ agent_root }}/{{ item.dest }}"
-        owner: root
-        group: root
-        mode: "0644"
-      loop:
-        - {src: Dockerfile.agent.j2, dest: Dockerfile}
-        - {src: docker-compose.agent.yml.j2, dest: docker-compose.yml}
+        - migrations
 
     - name: Install coordinator trust certificate
       ansible.builtin.copy:
@@ -93,9 +80,24 @@
         mode: "0600"
       no_log: true
 
-    - name: Build and start remote agent container
+    - name: Pull prebuilt agent image
       ansible.builtin.command:
-        cmd: docker compose up -d --build --force-recreate --remove-orphans
+        cmd: docker compose pull agent
+        chdir: "{{ agent_root }}"
+      register: pull_result
+      changed_when: "'Downloaded' in pull_result.stderr or 'Pull complete' in pull_result.stderr"
+
+    - name: Start remote agent container
+      ansible.builtin.command:
+        cmd: docker compose up -d --no-build --force-recreate --remove-orphans
         chdir: "{{ agent_root }}"
       register: compose_result
-      changed_when: "'Started' in compose_result.stderr or 'Created' in compose_result.stderr or 'Building' in compose_result.stderr"
+      changed_when: "'Started' in compose_result.stderr or 'Created' in compose_result.stderr or 'Recreated' in compose_result.stderr"
+
+    - name: Verify that the agent container is running
+      ansible.builtin.command:
+        cmd: docker compose ps --status running --services
+        chdir: "{{ agent_root }}"
+      register: running_services
+      changed_when: false
+      failed_when: "'agent' not in running_services.stdout_lines"

@@ -2,9 +2,7 @@ name: video-lab-agent
 
 services:
   agent:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: "{{ agent_image }}"
     command:
       - --coordinator
       - "{{ coordinator_url }}"

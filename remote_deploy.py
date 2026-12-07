@@ -20,6 +20,13 @@ PLAYBOOK = PROJECT / "ansible" / "deploy_agent.yml"
 STATUSES = {"queued", "installing", "waiting", "online", "failed"}
 FIELDS = {"request_id", "name", "host", "port", "user", "auth_type", "password",
           "private_key", "sudo_password", "threads"}
+DEFAULT_AGENT_IMAGE = "ghcr.io/thedeffect69/pythonkines-agent:ver6"
+DEFAULT_DEPLOY_TIMEOUT = 1200
+IMAGE_REFERENCE = re.compile(
+    r"(?:[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?/)*"
+    r"[a-z0-9]+(?:[._-][a-z0-9]+)*"
+    r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[a-f0-9]{64})?"
+)
 
 
 class DeployError(Exception):
@@ -110,7 +117,16 @@ def _production_inputs(svc):
     cert = Path(os.getenv("LAB_TLS_CERT") or Path(svc.path).resolve().parent / "tls" / "server.crt")
     if not cert.is_file():
         raise DeployError(409, "TLS-сертификат координатора не найден")
-    return public_url.rstrip("/"), cert
+    image = os.getenv("LAB_AGENT_IMAGE", DEFAULT_AGENT_IMAGE).strip()
+    if not IMAGE_REFERENCE.fullmatch(image):
+        raise DeployError(409, "Некорректный образ агента в LAB_AGENT_IMAGE")
+    try:
+        timeout = int(os.getenv("LAB_AGENT_DEPLOY_TIMEOUT", str(DEFAULT_DEPLOY_TIMEOUT)))
+    except ValueError:
+        raise DeployError(409, "LAB_AGENT_DEPLOY_TIMEOUT должен быть целым числом") from None
+    if not 60 <= timeout <= 7200:
+        raise DeployError(409, "LAB_AGENT_DEPLOY_TIMEOUT должен быть от 60 до 7200 секунд")
+    return public_url.rstrip("/"), cert, image, timeout
 
 
 def queue(svc, db, data, actor, retry_id=None):
@@ -118,7 +134,7 @@ def queue(svc, db, data, actor, retry_id=None):
     existing = db.execute("SELECT * FROM managed_servers WHERE request_id=?", (values["request_id"],)).fetchone()
     if existing:
         return get_server(db,existing["id"])
-    public_url, cert = _production_inputs(svc)
+    public_url, cert, agent_image, deploy_timeout = _production_inputs(svc)
     worker_id = retry_id or "remote-" + uuid.uuid4().hex[:12]
     worker_token = secrets.token_urlsafe(32)
     now = time.time()
@@ -142,7 +158,9 @@ def queue(svc, db, data, actor, retry_id=None):
     credentials = dict(worker_token=worker_token,
                        password=values["password"], private_key=values["private_key"],
                        sudo_password=values["sudo_password"])
-    thread = threading.Thread(target=_deploy, args=(svc, server, credentials, public_url, cert),
+    thread = threading.Thread(target=_deploy,
+                              args=(svc, server, credentials, public_url, cert,
+                                    agent_image, deploy_timeout),
                               name=f"deploy-{worker_id}", daemon=True)
     thread.start()
     return get_server(db, worker_id)
@@ -191,7 +209,9 @@ def _temporary_file(path, content):
     return path
 
 
-def run_ansible(server, credentials, public_url, cert):
+def run_ansible(server, credentials, public_url, cert, agent_image=None, deploy_timeout=None):
+    agent_image = agent_image or DEFAULT_AGENT_IMAGE
+    deploy_timeout = deploy_timeout or DEFAULT_DEPLOY_TIMEOUT
     with tempfile.TemporaryDirectory(prefix="video-lab-ansible-") as directory:
         root = Path(directory)
         known_hosts = root / "known_hosts"
@@ -212,7 +232,7 @@ def run_ansible(server, credentials, public_url, cert):
         variables = {
             "worker_id":server["id"], "worker_threads":server["threads"],
             "coordinator_url":public_url, "worker_token":credentials["worker_token"],
-            "coordinator_cert_file":str(cert),
+            "coordinator_cert_file":str(cert), "agent_image":agent_image,
         }
         variables_file = _temporary_file(root / "variables.json", json.dumps(variables))
         environment = os.environ.copy()
@@ -221,7 +241,7 @@ def run_ansible(server, credentials, public_url, cert):
         process = subprocess.run(["ansible-playbook", "-i", str(inventory_file), str(PLAYBOOK),
                                   "--extra-vars", "@" + str(variables_file)],
                                  cwd=PROJECT, env=environment, capture_output=True, text=True,
-                                 timeout=900, check=False)
+                                  timeout=deploy_timeout, check=False)
         if process.returncode:
             output = (process.stdout + "\n" + process.stderr)[-6000:]
             for secret in credentials.values():
@@ -230,11 +250,11 @@ def run_ansible(server, credentials, public_url, cert):
             raise RuntimeError(output.strip() or f"ansible-playbook завершился с кодом {process.returncode}")
 
 
-def _deploy(svc, server, credentials, public_url, cert):
+def _deploy(svc, server, credentials, public_url, cert, agent_image, deploy_timeout):
     try:
         started=time.time()
-        _set_status(svc, server["id"], "installing", "Ansible подключается по SSH")
-        run_ansible(server, credentials, public_url, cert)
+        _set_status(svc, server["id"], "installing", "Ansible устанавливает Docker и загружает готовый образ")
+        run_ansible(server, credentials, public_url, cert, agent_image, deploy_timeout)
         _set_status(svc, server["id"], "waiting", "Агент установлен, ожидаем heartbeat")
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:

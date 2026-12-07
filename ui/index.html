@@ -161,7 +161,7 @@
       <label>Пароль sudo (если отличается)<input name="sudo_password" type="password" autocomplete="off"></label>
     </div>
     <label>Число потоков<input name="threads" type="number" min="1" max="512" value="4" required></label>
-    <p id="remote-server-help" class="hint" hidden>Пароль или ключ используются только во время Ansible-установки и не сохраняются.</p>
+    <p id="remote-server-help" class="hint" hidden>Пароль или ключ используются только во время Ansible-установки и не сохраняются. Агент загружается из готового Docker-образа, поэтому сборка на сервере не выполняется.</p>
     <p class="form-error" role="alert"></p>
     <div class="actions"><button type="button" data-close>Отмена</button><button id="server-submit" class="primary">Создать сервер</button></div>
   </form></dialog>
