@@ -71,18 +71,21 @@
     <section id="workers-view" class="panel detail" hidden>
       <div class="section-head"><h2>Рабочие серверы</h2><button id="add-server" class="primary" hidden>Добавить сервер</button><button id="preview-server-form" hidden>Посмотреть SSH-форму</button></div>
       <p id="server-feedback" class="hint" role="status" hidden></p>
-      <div class="scroll" id="workers-list"></div>
+      <div id="workers-list" class="worker-picker" role="group" aria-label="Выбрать сервер"></div>
       <section id="worker-detail" hidden>
-        <div class="section-head"><h2 id="worker-title"></h2><div id="worker-actions" class="actions"></div></div>
-        <dl class="facts" id="worker-facts"></dl>
+        <div class="section-head worker-detail-head">
+          <div class="worker-heading"><h2 id="worker-title"></h2><span id="worker-stream" class="pill"></span></div>
+          <div id="worker-actions" class="actions"></div>
+        </div>
+        <div class="section-head worker-monitor-head">
+          <h3>Нагрузка и активность</h3>
+          <label>Период <select id="metric-window"><option value="900">15 минут</option><option value="3600">1 час</option></select></label>
+        </div>
+        <div id="worker-charts" class="metric-charts"></div>
         <section id="service-panel" hidden>
           <div class="section-head"><h3>Служба агента по SSH</h3><div id="service-actions" class="actions"></div></div>
           <p id="service-result" class="hint" role="status"></p>
         </section>
-        <h3>Последние метрики</h3>
-        <dl class="facts" id="worker-metrics"></dl>
-        <label>История измерений <select id="metric-window"><option value="900">15 минут</option><option value="3600">1 час</option></select></label>
-        <div id="worker-charts" class="metric-charts"></div>
       </section>
     </section>
     <section id="feed-view" class="panel detail" hidden>

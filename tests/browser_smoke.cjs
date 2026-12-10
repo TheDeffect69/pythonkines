@@ -121,8 +121,16 @@ async function main() {
     await page.locator("#settings-form button.primary").click();
     await page.locator("#settings-dialog").waitFor({state:"hidden"});
     assert.equal((await read("workers/w")).worker_rps, 7);
-    await workerPost("heartbeat",{stream_download:true});
-    await page.getByText("Доступно",{exact:true}).waitFor();
+    await page.getByText("Нет измерений за этот период",{exact:true}).first().waitFor();
+    await workerPost("heartbeat",{stream_download:true,metrics:{cpu_percent:0,
+      ram_used_bytes:512,ram_total_bytes:1024,free_space_gb:12,total_space_gb:16,
+      processed_per_second:7,download_bytes_per_second:1048576,active_downloads:1}});
+    await page.getByText("Потоковое скачивание доступно",{exact:true}).waitFor();
+    assert.ok(await page.locator("#worker-stream.good").isVisible());
+    const charts=page.locator("#worker-charts");
+    await charts.getByRole("img",{name:/Загрузка CPU.*0 %/}).waitFor();
+    await charts.getByRole("img",{name:/Занято на диске.*25 %/}).waitFor();
+    assert.equal(await charts.getByRole("img").count(),6);
     await page.locator("[data-tab=jobs]").click();
     const form=page.locator("#job-form");
     await page.locator("#new-job").click();

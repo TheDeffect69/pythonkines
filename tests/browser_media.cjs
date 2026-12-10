@@ -58,8 +58,8 @@ demo.main()`;
     await page.locator("#session-button").click();await page.locator("[name=token]").fill(token);
     await page.locator("#auth-form button.primary").click();
     await page.locator("[data-tab=workers]").click();
-    const serverRow=page.locator("#workers-list tbody tr").filter({hasText:"worker-2"});
-    await serverRow.waitFor();
+    const workerChoice=page.locator("#workers-list").getByRole("button",{name:/worker-2/});
+    await workerChoice.waitFor();
     assert.ok(await page.locator("#add-server").isHidden());
     await page.locator("#preview-server-form").click();
     const preview = page.locator("#server-form");
@@ -76,12 +76,14 @@ demo.main()`;
     assert.equal(await preview.locator('[name=password]').inputValue(),"");
     await preview.getByRole("button",{name:"Отмена",exact:true}).click();
     assert.equal((await read("workers")).length,3);
-    await serverRow.locator("td").nth(2).click();
+    await workerChoice.focus();
+    await workerChoice.press("Enter");
     assert.equal(await page.locator("#worker-title").textContent(),"worker-2");
+    assert.equal(await workerChoice.getAttribute("aria-pressed"),"true");
+    assert.ok(await workerChoice.evaluate(element=>element===document.activeElement));
     await page.locator("#worker-charts svg").first().waitFor();
     await page.locator("#metric-window").selectOption("3600");
     await page.locator('#worker-charts svg[aria-label*="60 минут"]').first().waitFor();
-    await serverRow.locator("td").first().getByRole("button").focus();
     async function create(name,mode,range) {
       await page.locator("[data-tab=jobs]").click();
       const response=await fetch(origin+"/api/jobs",{method:"POST",

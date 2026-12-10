@@ -127,7 +127,6 @@ async function request(path, method="GET", data, token=state.token, csv=false, c
 }
 const jobPath = id => "/jobs/"+encodeURIComponent(id);
 const workerPath = id => "/workers/"+encodeURIComponent(id);
-const blockLabel = c => c ? "#"+c.id+" · "+c.range_start+"…"+c.range_end : "—";
 const operate = () => ["operator","administrator"].includes(state.role);
 const admin = () => state.role === "administrator";
 const deployServers = () => admin() && state.kinescopeOnly;
@@ -182,11 +181,7 @@ function renderOverview() {
       button(j.name||"Задание "+j.id,()=>chooseJob(j),"link"),
       pill(j.status),j.source_mode==="kinescope_project"?"Весь проект":num(j.range_start)+" … "+(j.range_end==null?"∞":num(j.range_end)),num(j.processed),num(j.speed),num(j.errors)]})),
     "Заданий пока нет.");
-  table("workers-list",["Узел","Подключение","Потоки","Блок","Активные загрузки","Последняя связь"],
-    workers.map(w=>({selected:w.id===state.worker,onSelect:()=>chooseWorker(w),cells:[
-      button(w.name||w.id,()=>chooseWorker(w),"link"),
-      pill(!w.enabled?"disabled":w.online?"online":"offline"),num(w.thread_override??w.threads),blockLabel(w.current_chunk),num(w.metrics?.active_downloads),time(w.last_heartbeat)]})),
-    "Нет зарегистрированных узлов.");
+  renderWorkerPicker(workers);
   const alerts=monitor.evaluate(jobs,workers,Date.now()/1000);
   el("warnings").hidden=!alerts.length;
   el("warning-count").textContent="Предупреждения · "+alerts.length;
@@ -199,9 +194,31 @@ function chooseJob(job) {
   el("job-detail").scrollIntoView({block:"start"});
   refresh();
 }
-function chooseWorker(worker) {
-  el("worker-charts").replaceChildren();
-  state.worker=worker.id;
+function renderWorkerPicker(workers) {
+  const host=el("workers-list");
+  const entries=workers.map(w=>[w.id,w.name||w.id,!w.enabled?"disabled":w.online?"online":"offline"]);
+  const signature=JSON.stringify([Boolean(state.token),state.worker,entries]);
+  if (host.dataset.signature===signature) return;
+  const focused=host.contains(document.activeElement)?document.activeElement.dataset.workerId:null;
+  host.dataset.signature=signature;
+  if (!entries.length) {
+    host.replaceChildren(node("p",state.token?"Нет зарегистрированных узлов.":"Войдите, чтобы увидеть серверы.","empty"));
+    return;
+  }
+  const controls=entries.map(([id,name,status])=>{
+    const control=button(null,()=>chooseWorker(id),"worker-choice");
+    control.dataset.workerId=id;
+    control.setAttribute("aria-pressed",String(id===state.worker));
+    control.append(node("span",name,"worker-choice-name"),pill(status));
+    return control;
+  });
+  host.replaceChildren(...controls);
+  if (focused) controls.find(control=>control.dataset.workerId===focused)?.focus({preventScroll:true});
+}
+function chooseWorker(id) {
+  const worker=state.workers.find(w=>w.id===id);
+  if (!worker || state.worker===id) return;
+  state.worker=id;
   state.generation++;
   renderOverview();
   renderWorker(worker);
@@ -229,29 +246,32 @@ function renderNodeList(workers) {
 }
 function renderServerFeedback() {
   const box=el("server-feedback");
-  box.hidden=!deployServers() || !newServers.size;
   const rows=[];
-  for (const record of newServers.values()) {
+  for (const record of deployServers()?newServers.values():[]) {
     const worker=state.workers.find(w=>w.id===record.id);
+    if (worker && record.status==="online") continue;
     let message;
-    if (worker?.online) message="на связи · heartbeat "+time(worker.last_heartbeat);
-    else if (record.status==="failed") message=record.detail||record.error||"установка завершилась ошибкой";
+    if (record.status==="failed") message=record.detail||record.error||"установка завершилась ошибкой";
     else if (["queued","installing","waiting"].includes(record.status)) message=record.detail||"выполняется Ansible-установка";
     else if (worker) message="нет связи · последний heartbeat "+time(worker.last_heartbeat);
     else message="ожидание регистрации и первого heartbeat";
     const row=node("div",null,"actions");
-    row.append(node("span",(record.name||record.id)+" · "+record.id+" — "+message));
+    row.append(node("span",(record.name||record.id)+" — "+message));
     if (state.kinescopeOnly && record.status==="failed") {
       row.append(button("Повторить установку",()=>openServerSetup(record),"link"));
     }
     if (state.kinescopeOnly && ["online","failed"].includes(record.status)) {
-      row.append(button("Убрать из пула",()=>confirmAction("Убрать сервер "+record.name,
-        "Текущие блоки вернутся в очередь. Принятые координатором видео и история сохранятся.",
-        ()=>request("/servers/"+encodeURIComponent(record.id),"DELETE")),"danger"));
+      row.append(removeServerButton(record));
     }
     rows.push(row);
   }
   box.replaceChildren(...rows);
+  box.hidden=!rows.length;
+}
+function removeServerButton(record) {
+  return button("Убрать из пула",()=>confirmAction("Убрать сервер "+(record.name||record.id),
+    "Текущие блоки вернутся в очередь. Принятые координатором видео и история сохранятся.",
+    ()=>request("/servers/"+encodeURIComponent(record.id),"DELETE")),"danger");
 }
 function serverRequestId() {
   if (crypto.randomUUID) return crypto.randomUUID();
@@ -567,66 +587,110 @@ function renderEvents(id,source,term) {
       [e.worker_id,e.external_id].filter(v=>v!=null).join(" · ")||"—",e.message||e.detail||"—"]})),
     "Нет подходящих записей.");
 }
-const metricLabels = {
-  active_checks:"Активные проверки",active_downloads:"Активные загрузки",free_space_gb:"Свободно, ГБ",
-  total_space_gb:"Объём диска, ГБ",uptime_seconds:"Время работы, с",processed_per_second:"Скорость проверки, ID/с",
-  download_bytes_per_second:"Скорость загрузки, Б/с",bytes_downloaded:"Загружено, Б",processed:"Обработано ID",
-  found:"Найдено",errors:"Ошибки",retries:"Повторы",http_requests:"HTTP-запросы",http_statuses:"HTTP-статусы",
-  cpu_percent:"Загрузка CPU, %",load_average:"Системная нагрузка",ram_total_bytes:"RAM всего, Б",ram_used_bytes:"RAM занято, Б",
-  swap_used_bytes:"Swap занято, Б",disk_read_bytes:"Прочитано с диска, Б",disk_write_bytes:"Записано на диск, Б",
-  network_rx_bytes:"Входящий трафик, Б",network_tx_bytes:"Исходящий трафик, Б",open_files:"Открытые файлы",
-  active_connections:"Активные соединения",active_items:"Активные материалы",avg_check_seconds:"Средняя проверка, с",avg_download_seconds:"Средняя загрузка, с"
-};
+const percent = value=>num(value)+" %";
+const usage = (used,total)=>Number.isFinite(used) && total>0?Math.max(0,Math.min(100,100*used/total)):null;
+const workerCharts = [
+  {key:"cpu",label:"Загрузка CPU",color:"#91d6ba",read:m=>m.cpu_percent,format:percent,max:100},
+  {key:"ram",label:"Память",color:"#b3b0f2",read:m=>usage(m.ram_used_bytes,m.ram_total_bytes),format:percent,max:100},
+  {key:"disk",label:"Занято на диске",color:"#ffb376",
+    read:m=>Number.isFinite(m.free_space_gb)?usage(m.total_space_gb-m.free_space_gb,m.total_space_gb):null,format:percent,max:100},
+  {key:"checks",label:"Проверка ID",color:"#8ecae8",read:m=>m.processed_per_second,format:v=>num(v)+" ID/с"},
+  {key:"speed",label:"Скорость скачивания",color:"#e9c78f",read:m=>m.download_bytes_per_second,format:v=>size(v)+"/с"},
+  {key:"downloads",label:"Активные загрузки",color:"#a1cf93",read:m=>m.active_downloads,format:num,step:1}
+];
+const chartClock=new Intl.DateTimeFormat("ru-RU",{hour:"2-digit",minute:"2-digit"});
 el("metric-window").onchange=()=>{state.generation++;refresh();};
+function svgNode(tag,attrs) {
+  const element=document.createElementNS("http://www.w3.org/2000/svg",tag);
+  for (const [key,value] of Object.entries(attrs)) element.setAttribute(key,value);
+  return element;
+}
+function drawWorkerChart(chart,samples,start,seconds,maxGap) {
+  const card=node("article",null,"metric-card");
+  card.style.setProperty("--metric-color",chart.color);
+  const heading=node("header",null,"metric-card-heading");
+  const points=samples.map(s=>({ts:s.ts,value:chart.read(s.metrics)}));
+  const values=points.filter(p=>Number.isFinite(p.value) && p.value>=0);
+  const latest=values.at(-1);
+  const value=node("strong",latest?chart.format(latest.value):"—");
+  if (latest) value.title="Измерено "+time(latest.ts);
+  heading.append(node("h4",chart.label),value);
+  card.append(heading);
+  if (!latest) {
+    card.append(node("p","Нет измерений за этот период","metric-empty"));
+    return card;
+  }
+
+  const peak=Math.max(0,...values.map(p=>p.value));
+  const scaleUnit=chart.key==="speed" && peak>=1024?1024**Math.min(4,Math.floor(Math.log2(peak)/10)):1;
+  const factor=scaleUnit*10**Math.floor(Math.log10(peak/scaleUnit||1));
+  const step=Math.max(chart.step||0,factor/2);
+  const ceiling=chart.max||Math.max(2*step,Math.ceil(peak/(2*step))*2*step);
+  const frame=node("div",null,"metric-frame");
+  const scale=node("div",null,"metric-scale");
+  scale.setAttribute("aria-hidden","true");
+  scale.append(...[ceiling,ceiling/2,0].map(tick=>node("span",chart.format(tick))));
+
+  const width=400,height=120,padding=3;
+  const plot=svgNode("svg",{viewBox:`0 0 ${width} ${height}`,preserveAspectRatio:"none",role:"img",
+    "aria-label":`${chart.label} за ${seconds/60} минут. Последнее измерение ${chart.format(latest.value)}`});
+  const gradientId="metric-fill-"+chart.key;
+  const defs=svgNode("defs",{});
+  const gradient=svgNode("linearGradient",{id:gradientId,x1:"0",y1:"0",x2:"0",y2:"1",gradientUnits:"objectBoundingBox"});
+  gradient.append(svgNode("stop",{offset:"0%","stop-color":chart.color,"stop-opacity":.3}),
+    svgNode("stop",{offset:"100%","stop-color":chart.color,"stop-opacity":.025}));
+  defs.append(gradient);
+  plot.append(defs);
+
+  const segments=[];
+  let segment=null,previous=null;
+  for (const {ts,value} of points) {
+    if (!Number.isFinite(value) || value<0) { previous=null; continue; }
+    if (previous===null || ts-previous>maxGap) {
+      segment=[];
+      segments.push(segment);
+    }
+    const x=padding+(width-2*padding)*(ts-start)/seconds;
+    const y=height-padding-(height-2*padding)*Math.min(1,value/ceiling);
+    segment.push([x,y]);
+    previous=ts;
+  }
+  const fill=[],lines=[];
+  for (const part of segments) {
+    const path="M"+part.map(([x,y])=>`${x.toFixed(2)},${y.toFixed(2)}`).join("L");
+    // A very short segment with rounded caps keeps a lone sample visible.
+    lines.push(part.length===1?path+"h.01":path);
+    if (part.length>1) fill.push(`${path}V${height}H${part[0][0].toFixed(2)}Z`);
+  }
+  plot.append(svgNode("path",{class:"metric-area",d:fill.join(" "),fill:`url(#${gradientId})`}),
+    svgNode("path",{class:"metric-line",d:lines.join(" "),"vector-effect":"non-scaling-stroke"}));
+
+  const timeline=node("div",null,"metric-timeline");
+  timeline.setAttribute("aria-hidden","true");
+  timeline.append(...[start,start+seconds/2,start+seconds].map(t=>node("span",chartClock.format(t*1000))));
+  frame.append(scale,plot,timeline);
+  card.append(frame);
+  return card;
+}
 function drawWorkerCharts(samples,worker,seconds) {
   const end=Date.now()/1000, start=end-seconds;
-  const data=samples.filter(s=>s.ts>=start && s.ts<=end).reverse();
-  const series=[
-    ["CPU","%",m=>m.cpu_percent],["RAM","%",m=>m.ram_total_bytes>0?100*m.ram_used_bytes/m.ram_total_bytes:null],
-    ["Обработка","ID/с",m=>m.processed_per_second],["Загрузка","МиБ/с",m=>m.download_bytes_per_second==null?null:m.download_bytes_per_second/1048576]
-  ];
-  el("worker-charts").replaceChildren(...series.map(([label,unit,read])=>{
-    const panel=node("div"), points=data.map(s=>({ts:s.ts,v:read(s.metrics)}));
-    const valid=points.filter(p=>Number.isFinite(p.v));
-    panel.append(node("strong",label+" · "+unit));
-    if (!valid.length) {panel.append(node("p","Нет измерений за выбранный период"));return panel;}
-    const max=unit==="%"?100:Math.max(1,...valid.map(p=>p.v));
-    const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
-    svg.setAttribute("viewBox","0 0 300 76");svg.setAttribute("role","img");
-    svg.setAttribute("aria-label",label+" за "+seconds/60+" минут");
-    const path=document.createElementNS(svg.namespaceURI,"path");
-    let previous=null,commands=[];
-    for(const p of points) {
-      if (!Number.isFinite(p.v)) {previous=null;continue;}
-      const x=(p.ts-start)/seconds*298+1,y=73-70*Math.min(1,Math.max(0,p.v/max));
-      const gap=previous===null || p.ts-previous>worker.heartbeat_interval_seconds*2;
-      commands.push((gap?"M":"L")+x+" "+y);
-      if(gap) commands.push("l0.1 0");
-      previous=p.ts;
-    }
-    path.setAttribute("d",commands.join(" "));svg.append(path);
-    panel.append(svg,node("small","Шкала 0–"+num(max)+" "+unit+" · последнее: "+num(valid.at(-1).v)+" "+unit));
-    return panel;
-  }));
+  const data=samples.filter(s=>s.metrics && s.ts>=start && s.ts<=end).sort((a,b)=>a.ts-b.ts);
+  const maxGap=2*(worker.heartbeat_interval_seconds||5);
+  el("worker-charts").replaceChildren(...workerCharts.map(chart=>drawWorkerChart(chart,data,start,seconds,maxGap)));
 }
 function renderWorker(w) {
-  el("worker-detail").hidden=!w;
+  const detail=el("worker-detail");
+  detail.hidden=!w;
+  if (detail.dataset.workerId!==(w?.id||"")) {
+    detail.dataset.workerId=w?.id||"";
+    el("worker-charts").replaceChildren();
+  }
   renderService(w);
   if (!w) return;
   el("worker-title").textContent=w.name||w.id;
-  facts("worker-facts",[["ID",w.id],["Адрес",w.host||w.address],["Версия агента",w.version],
-    ["Потоковое скачивание",w.stream_download?"Доступно":"Недоступно"],
-    ["Последняя связь",time(w.last_heartbeat)],["Текущий блок",blockLabel(w.current_chunk)],["Потоки",num(w.thread_override??w.threads)]]);
-  const metrics=w.metrics||{};
-  const display=Object.entries(metrics).map(([key,value])=>{
-    let valueText=value;
-    if (key==="active_items" && Array.isArray(value)) {
-      valueText=value.map(i=>[i.external_id,i.title,statusText[i.status]||i.status,size(i.bytes)+" / "+size(i.size)].filter(Boolean).join(" · ")).join("\n")||"—";
-    } else if (typeof value==="number") valueText=num(value);
-    else if (typeof value==="object") valueText=JSON.stringify(value);
-    return [metricLabels[key]||key,valueText];
-  });
-  facts("worker-metrics",display.length?display:[["Состояние","Ожидание первого отчёта агента"]]);
+  const stream=el("worker-stream");
+  stream.classList.toggle("good",Boolean(w.stream_download));
+  stream.textContent=w.stream_download?"Потоковое скачивание доступно":"Потоковое скачивание недоступно";
   const host=el("worker-actions");host.replaceChildren();
   if (!operate()) return;
   host.append(button("Настройки узла",()=>settings("Параметры узла",workerPath(w.id),[
@@ -638,6 +702,8 @@ function renderWorker(w) {
     if (w.enabled) confirmAction("Отключить узел","Координатор прекратит выдавать узлу новые блоки.",exec);
     else run(exec);
   }));
+  const managed=deployServers()?newServers.get(w.id):null;
+  if (managed?.status==="online") host.append(removeServerButton(managed));
 }
 const serviceInfo=new Map();
 const serviceActions=[
@@ -648,11 +714,10 @@ const serviceActions=[
 ];
 function renderService(w) {
   const panel=el("service-panel"), actions=el("service-actions"), feedback=el("service-result");
-  panel.hidden=!w||!admin(); actions.replaceChildren(); feedback.textContent="";
+  panel.hidden=!admin()||w?.ssh_configured!==true; actions.replaceChildren(); feedback.textContent="";
   if (panel.hidden) return;
-  const configured=w.ssh_configured===true;
   const info=serviceInfo.get(w.id);
-  feedback.textContent=configured ? info?.message||"" : "Узел отсутствует в SSH-инвентаре координатора.";
+  feedback.textContent=info?.message||"";
   for (const [action,label,explanation] of serviceActions) {
     const invoke=async()=>{
       if (serviceInfo.get(w.id)?.pending) return;
@@ -674,7 +739,7 @@ function renderService(w) {
       if (action==="status") run(invoke);
       else confirmAction(label+" · "+(w.name||w.id),explanation,invoke);
     });
-    control.disabled=!configured||Boolean(info?.pending);
+    control.disabled=Boolean(info?.pending);
     actions.append(control);
   }
 }
@@ -754,7 +819,7 @@ function logout() {
   el("updated").textContent="Данные координатора";
   el("auth-form").reset();el("job-form").reset();el("filter-id").value="";el("filter-status").value="";
   el("events-list").replaceChildren();el("items-list").replaceChildren();el("audit-list").replaceChildren();
-  el("job-facts").replaceChildren();el("worker-facts").replaceChildren();el("worker-metrics").replaceChildren();
+  el("job-facts").replaceChildren();
   renderOverview();renderJob(null);renderWorker(null);notice("");selectTab("jobs");
 }
 function openDialog(id) {
