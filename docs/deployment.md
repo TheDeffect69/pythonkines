@@ -15,8 +15,8 @@ docker compose version
 обращаться к координатору:
 
 ```console
-git clone https://github.com/TheDeffect69/pythongorb.git
-cd pythongorb
+git clone --branch ver7 https://github.com/TheDeffect69/pythonkines.git
+cd pythonkines
 cp .env.example .env
 nano .env
 docker compose up -d --build
@@ -26,8 +26,8 @@ docker compose up -d --build
 SAN автоматически создаваемого TLS-сертифика. Если адрес изменился, не удаляйте весь volume:
 замените только файлы в `/data/tls` на правильный сертификат и ключ.
 
-Версия Ver6 разворачивает удалённого агента из готового контейнерного образа. По умолчанию используется
-`ghcr.io/thedeffect69/pythonkines-agent:ver6`. Значение можно заменить через `AGENT_IMAGE` в `.env`, в том
+Координатор разворачивает удалённого агента из готового контейнерного образа. По умолчанию используется
+`ghcr.io/thedeffect69/pythonkines-agent:ver7`. Значение можно заменить через `AGENT_IMAGE` в `.env`, в том
 числе закрепить неизменяемый тег `sha-...` или digest `@sha256:...`. Предел ожидания Ansible задаёт
 `AGENT_DEPLOY_TIMEOUT` (по умолчанию 1200 секунд).
 
@@ -84,23 +84,36 @@ Playwright, FFmpeg и FFprobe. Исходники и тяжёлые зависи
 по полю **Потоковое скачивание** в карточке узла. Для ранее установленных агентов повторно разверните
 актуальный образ с этими зависимостями.
 
-### Однократная публикация образа Ver6
+### Публикация и обновление образа
 
-После первого push ветки `Ver6` откройте GitHub → **Actions → Publish agent image** и дождитесь зелёного
-статуса. Workflow собирает образ один раз на GitHub Actions и публикует теги `ver6` и `sha-...` в GHCR.
-Затем откройте на странице репозитория **Packages → pythonkines-agent → Package settings → Change
-visibility** и сделайте пакет **Public**. Это требуется только один раз: удалённые VM тогда выполняют
-`docker pull` без GitHub-токена. Не помещайте персональный GitHub-токен в `.env` или интерфейс проекта.
+После push в `ver7` workflow **Publish agent image** собирает образ и публикует теги `ver7` и `sha-...`
+в GHCR. Публичный пакет доступен удалённым VM без токена GitHub. При первой публикации в новый пакет
+его видимость можно изменить в **Packages → pythonkines-agent → Package settings → Change visibility**.
 
 Проверить доступность образа до подключения агентов можно на любой машине с Docker:
 
 ```console
-docker pull ghcr.io/thedeffect69/pythonkines-agent:ver6
+docker pull ghcr.io/thedeffect69/pythonkines-agent:ver7
 ```
 
 Если команда отвечает `denied` или `unauthorized`, workflow ещё не закончил работу либо пакет остаётся
 приватным. Если образ опубликован под другим владельцем репозитория, измените `images:` в
 `.github/workflows/agent-image.yml` и `AGENT_IMAGE` в `.env` на один и тот же адрес.
+
+Для нового подключения пересоберите координатор из `ver7` командой `docker compose up -d --build coordinator`.
+Если в `.env` задан `AGENT_IMAGE`, обновите его на `ghcr.io/thedeffect69/pythonkines-agent:ver7` до перезапуска.
+
+Для уже установленного агента дождитесь завершения его текущих заданий. На Ubuntu-узле замените `image:`
+у сервиса `agent` в `/opt/video-lab-agent/docker-compose.yml` на `ghcr.io/thedeffect69/pythonkines-agent:ver7` и выполните:
+
+```console
+cd /opt/video-lab-agent
+sudo docker compose pull agent
+sudo docker compose up -d --no-build agent
+sudo docker compose ps agent
+```
+
+Проверьте статус «На связи» в панели после запуска.
 
 SSH-пароль или приватный ключ хранятся только во временном каталоге на время Ansible-запуска и удаляются
 после его завершения. В SQLite сохраняется только SHA-256 уникального токена агента. Ключ хоста SSH при

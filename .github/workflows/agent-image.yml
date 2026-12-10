@@ -3,7 +3,7 @@ name: Publish agent image
 on:
   push:
     branches:
-      - Ver6
+      - ver7
   workflow_dispatch:
 
 permissions:
@@ -34,10 +34,11 @@ jobs:
         with:
           images: ghcr.io/thedeffect69/pythonkines-agent
           tags: |
-            type=raw,value=ver6
+            type=raw,value=ver7,enable=${{ github.ref == 'refs/heads/ver7' }}
             type=sha,prefix=sha-
 
       - name: Build and publish agent image
+        id: publish
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -48,3 +49,10 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify published agent image
+        env:
+          AGENT_IMAGE: ghcr.io/thedeffect69/pythonkines-agent@${{ steps.publish.outputs.digest }}
+        run: |
+          docker run --rm --entrypoint python "$AGENT_IMAGE" -c \
+            'import agent, stream_download; assert stream_download.available()'

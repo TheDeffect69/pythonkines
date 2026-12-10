@@ -20,7 +20,7 @@ PLAYBOOK = PROJECT / "ansible" / "deploy_agent.yml"
 STATUSES = {"queued", "installing", "waiting", "online", "failed"}
 FIELDS = {"request_id", "name", "host", "port", "user", "auth_type", "password",
           "private_key", "sudo_password", "threads"}
-DEFAULT_AGENT_IMAGE = "ghcr.io/thedeffect69/pythonkines-agent:ver6"
+DEFAULT_AGENT_IMAGE = "ghcr.io/thedeffect69/pythonkines-agent:ver7"
 DEFAULT_DEPLOY_TIMEOUT = 1200
 IMAGE_REFERENCE = re.compile(
     r"(?:[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?/)*"
