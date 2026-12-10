@@ -1,4 +1,5 @@
 """Discover an authorized public HLS recording and assemble local media segments."""
+import http.client
 import importlib.util
 import json
 import os
@@ -174,7 +175,7 @@ def discover(page_url, timeout, permit, cancel):
         return manifest
     if dash:
         raise StreamError("stream_dash_unsupported", "skipped")
-    raise StreamError("stream_not_found", "skipped")
+    raise StreamError("stream_player_timeout", "retry_wait")
 
 
 def attributes(line):
@@ -186,16 +187,31 @@ def attributes(line):
 
 
 class HLSDownload:
-    def __init__(self, root, request, cancel, disk, on_bytes, on_progress):
+    def __init__(self, root, request, cancel, disk, on_bytes, on_progress, retry=None):
         self.root, self.request, self.cancel = root, request, cancel
         self.disk, self.on_bytes, self.on_progress = disk, on_bytes, on_progress
+        self.retry = retry if retry is not None else lambda operation: operation()
         self.files = {}
         self.total_bytes = 0
 
+    @staticmethod
+    def read_response(response, size):
+        try:
+            return response.read(size)
+        except (OSError, http.client.HTTPException):
+            raise StreamError("stream_segment_incomplete", "retry_wait") from None
+
     def playlist(self, url):
-        self.cancel()
-        with self.request(provider_url(url)) as response:
-            body = response.read(MAX_PLAYLIST_BYTES + 1)
+        url = provider_url(url)
+        def fetch():
+            self.cancel()
+            with self.request(url) as response:
+                body = self.read_response(response, MAX_PLAYLIST_BYTES + 1)
+                length = getattr(response, "headers", {}).get("Content-Length")
+                if length is not None and len(body) < int(length) <= MAX_PLAYLIST_BYTES:
+                    raise StreamError("stream_segment_incomplete", "retry_wait")
+                return body
+        body = self.retry(fetch)
         if len(body) > MAX_PLAYLIST_BYTES or not body.startswith(b"#EXTM3U"):
             raise StreamError("invalid_stream_playlist")
         try:
@@ -241,30 +257,35 @@ class HLSDownload:
             raise StreamError("stream_too_large")
         suffix = Path(urlsplit(url).path).suffix.lower()
         name = f"segment-{len(self.files):05}{suffix if suffix in SEGMENT_SUFFIXES else '.ts'}"
-        with self.request(url) as response, (self.root / name).open("wb") as output:
+        path = self.root / name
+        size = self.retry(lambda: self.write_resource(url, path))
+        self.files[url] = name
+        self.total_bytes += size
+        self.on_bytes(size)
+        return name
+
+    def write_resource(self, url, path):
+        self.cancel()
+        with self.request(url) as response, path.open("wb") as output:
             length = response.headers.get("Content-Length")
             expected = int(length) if length is not None else None
             if expected is not None and (expected <= 0 or self.total_bytes + expected > MAX_MEDIA_BYTES):
                 raise StreamError("stream_too_large")
             self.disk(expected or 0)
-            remaining = expected
+            written = 0
             while True:
                 self.cancel()
-                block = response.read(256 * 1024)
+                block = self.read_response(response, 256 * 1024)
                 if not block:
                     break
-                if self.total_bytes + len(block) > MAX_MEDIA_BYTES:
+                if self.total_bytes + written + len(block) > MAX_MEDIA_BYTES:
                     raise StreamError("stream_too_large")
                 self.disk(len(block))
                 output.write(block)
-                self.on_bytes(len(block))
-                self.total_bytes += len(block)
-                if remaining is not None:
-                    remaining -= len(block)
-            if not output.tell() or remaining not in (None, 0):
+                written += len(block)
+            if not written or (expected is not None and written != expected):
                 raise StreamError("stream_segment_incomplete", "retry_wait")
-        self.files[url] = name
-        return name
+        return written
 
     def localize(self, url):
         selected = self.select(url)

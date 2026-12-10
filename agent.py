@@ -972,7 +972,8 @@ class Worker:
                     track("download_queued")
                     self.metrics.add("found")
                     self.metrics.update(item, status="download_queued")
-                    self.save_stream(item, chunk, source, manifest, page, timeout, reserve, permit, cancel, pause)
+                    self.save_stream(item, chunk, source, manifest, page, timeout, reserve,
+                                     permit, cancel, pause, call)
                     return {"status":"completed"}
 
                 if phase == "check":
@@ -1045,7 +1046,7 @@ class Worker:
             except (OSError, http.client.HTTPException) as err:
                 if isinstance(err, OSError) and err.errno == 28:
                     raise DiskUnavailable(max(reserve + 1, shutil.disk_usage(self.root).free + 1)) from None
-                failure = SourceError("retry_wait", "io_interrupted")
+                failure = SourceError("failed" if mode == "kinescope_download" else "retry_wait", "io_interrupted")
             except (SourceError, stream_download.StreamError) as err:
                 failure = err
             if failure.code == "insufficient_disk":
@@ -1071,7 +1072,7 @@ class Worker:
                 call("lifecycle", {})
             pause(delay_for(attempt, failure.retry_after))
 
-    def save_stream(self, item, chunk, source, manifest, page, timeout, reserve, permit, cancel, pause):
+    def save_stream(self, item, chunk, source, manifest, page, timeout, reserve, permit, cancel, pause, call):
         root = confined(self.root, self.root / "jobs" / str(chunk["job_id"]))
         root.mkdir(parents=True, exist_ok=True)
         check_disk(root, reserve)
@@ -1086,12 +1087,34 @@ class Worker:
                 raise stream_download.StreamError("stream_segment_incomplete", "retry_wait")
             return response
 
+        def retry_resource(operation):
+            retries = int(chunk.get("max_retries", 4))
+            for attempt in range(retries + 1):
+                cancel()
+                try:
+                    return operation()
+                except (SourceError, stream_download.StreamError) as error:
+                    if error.code == "insufficient_disk" or error.status not in {"retry_wait", "rate_limited"}:
+                        raise
+                    if attempt == retries:
+                        # The resource has used its retry budget. Keep the error but do not restart the video.
+                        raise SourceError("failed", error.code, error.retry_after) from None
+                    if error.code.startswith("http_"):
+                        status = int(error.code[5:])
+                        self.metrics.http_status(status)
+                        if status == 429 or status >= 500:
+                            call("permit", {"kind":"download", "result_status":status,
+                                            "retry_after":error.retry_after})
+                    self.metrics.add("retries")
+                    pause(delay_for(attempt, error.retry_after))
+
         with tempfile.TemporaryDirectory(prefix=f".stream-{chunk['attempt']}-", dir=root) as directory:
             staging = Path(directory)
             started = time.monotonic()
             hls = stream_download.HLSDownload(staging, request, cancel, lambda size: check_disk(root, reserve, size),
                 lambda size: self.metrics.bytes(item, size),
-                lambda done, total: self.metrics.update(item, segments_done=done, segments_total=total))
+                lambda done, total: self.metrics.update(item, segments_done=done, segments_total=total),
+                retry=retry_resource)
             tracks, expected, audio_expected = hls.localize(manifest)
             self.metrics.timing("download", time.monotonic()-started)
             self.metrics.update(item, status="assembling")

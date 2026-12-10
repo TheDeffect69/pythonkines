@@ -1,16 +1,20 @@
 import contextlib
 import functools
+import http.client
 import io
 import subprocess
 import threading
 import unittest
 import urllib.request
+from collections import Counter
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from agent import Coordinator as AgentAPI, Worker
+from agent import Coordinator as AgentAPI, SourceError, Worker
 from coordinator import Coordinator, Handler, Server, select_feed
 import gallery
 import stream_download
@@ -19,6 +23,25 @@ import stream_download
 class SilentFiles(SimpleHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+
+class InterruptedResponse:
+    def __init__(self, response):
+        self.response = response
+        self.status, self.headers = response.status, response.headers
+        self.sent = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.response.close()
+
+    def read(self, size):
+        if self.sent:
+            raise http.client.IncompleteRead(b"")
+        self.sent = True
+        return self.response.read(min(size, 32))
 
 
 @contextlib.contextmanager
@@ -34,6 +57,37 @@ def serve(server):
 
 
 class StreamTest(unittest.TestCase):
+    def test_fragment_exhausts_its_retries_without_restarting_player(self):
+        url = "https://kinescope.io/recording/"
+        playlist = b"#EXTM3U\n#EXTINF:2,\none.ts\n#EXTINF:2,\ntwo.ts\n#EXT-X-ENDLIST"
+        requests = Counter()
+        feedback = []
+
+        def open_media(address, *_):
+            name = address.rsplit("/", 1)[1]
+            requests[name] += 1
+            if name == "two.ts":
+                raise SourceError("retry_wait", "http_503", retry_after=1)
+            body = playlist if name == "index.m3u8" else b"fragment"
+            response = io.BytesIO(body)
+            response.status, response.headers = 200, {"Content-Length": str(len(body))}
+            return response
+
+        with TemporaryDirectory() as directory:
+            worker = Worker(AgentAPI("http://127.0.0.1:8080", "test"), None, "w", 1, Path(directory), 2)
+            chunk = {"id": 1, "job_id": 1, "attempt": 1, "source_mode": "kinescope_download",
+                     "source_url": url, "max_retries": 2}
+            with patch.object(stream_download, "available", return_value=True), \
+                 patch.object(stream_download, "discover", return_value=url+"index.m3u8") as browser, \
+                 patch.object(worker.public_kinescope, "open", side_effect=open_media):
+                result = worker.process_item(42, chunk, lambda _: None, lambda: None,
+                                             lambda _: None, lambda action, body: feedback.append((action, body)))
+            browser.assert_called_once()
+            self.assertEqual((result["status"], result["error"]), ("failed", "http_503"))
+            self.assertEqual(requests, {"index.m3u8": 1, "one.ts": 1, "two.ts": 3})
+            self.assertEqual(feedback, [("permit", {"kind": "download", "result_status": 503, "retry_after": 1})]*3)
+            self.assertEqual(list((Path(directory) / "jobs" / "1").iterdir()), [])
+
     def test_protected_and_live_playlists_stop_before_segment_requests(self):
         for extra, reason in [
             ('#EXT-X-KEY:METHOD=SAMPLE-AES,URI="https://kinescope.io/key"\n#EXT-X-ENDLIST', "stream_encrypted"),
@@ -56,6 +110,18 @@ class StreamTest(unittest.TestCase):
                     "https://localhost/a", "https://name@kinescope.io/a"):
             with self.subTest(url=url), self.assertRaises(stream_download.StreamError):
                 stream_download.provider_url(url)
+
+    @unittest.skipUnless(stream_download.available(), "requires Playwright, a Chromium browser, FFmpeg and FFprobe")
+    def test_player_without_manifest_returns_retryable_timeout(self):
+        with TemporaryDirectory() as directory:
+            (Path(directory) / "index.html").write_text("<p>Waiting for the player</p>")
+            files = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(SilentFiles, directory=directory))
+            clock = count(step=5)
+            with serve(files) as endpoint, patch.object(stream_download, "provider_url", side_effect=lambda url: url), \
+                 patch.object(stream_download, "time", SimpleNamespace(monotonic=clock.__next__)):
+                with self.assertRaises(stream_download.StreamError) as error:
+                    stream_download.discover(endpoint + "/index.html", 5, lambda _: None, lambda: None)
+            self.assertEqual((error.exception.code, error.exception.status), ("stream_player_timeout", "retry_wait"))
 
     @unittest.skipUnless(stream_download.available(), "requires Playwright, a Chromium browser, FFmpeg and FFprobe")
     def test_browser_to_gallery_with_separate_audio(self):
@@ -108,16 +174,36 @@ class StreamTest(unittest.TestCase):
                 with serve(files) as fixture, serve(coordinator) as endpoint:
                     worker = Worker(AgentAPI(endpoint,"test-worker-token"),None,"w",1,root,2)
                     discover = stream_download.discover
+                    launches = 0
+                    requests = Counter()
+                    interrupted = "video1.ts" if container == "mpegts" else "video1.m4s"
                     def browser(_page, *args):
+                        nonlocal launches
+                        launches += 1
+                        if container == "mpegts" and launches == 1:
+                            raise stream_download.StreamError("stream_player_timeout", "retry_wait")
                         return discover(fixture + "/index.html", *args)
                     def accept_test_origin(url):
                         self.assertTrue(url.startswith(fixture + "/"), url)
                         return url
+                    def open_media(url, timeout, _):
+                        name = url.rsplit("/", 1)[1]
+                        requests[name] += 1
+                        response = urllib.request.urlopen(url, timeout=timeout)
+                        if name == interrupted and requests[name] == 1:
+                            return InterruptedResponse(response)
+                        return response
                     with patch.object(stream_download,"provider_url",side_effect=accept_test_origin), \
                          patch.object(stream_download,"discover",side_effect=browser), \
-                         patch.object(worker.public_kinescope,"open",side_effect=lambda url, timeout, _: urllib.request.urlopen(url,timeout=timeout)):
+                         patch.object(worker.public_kinescope,"open",side_effect=open_media):
                         worker.run_chunk(chunk)
                     self.assertGreater(worker.metrics.stats["http_requests"], 7)
+                    self.assertEqual(launches, 2 if container == "mpegts" else 1)
+                    self.assertEqual({name: count for name, count in requests.items() if count > 1},
+                                     {interrupted: 2})
+                    self.assertEqual(worker.metrics.stats["bytes_downloaded"],
+                                     sum((media / name).stat().st_size for name in requests
+                                         if not name.endswith(".m3u8")))
                 with svc.transaction() as db:
                     db.execute("UPDATE workers SET last_heartbeat=0 WHERE id='w'")
                     feed = select_feed(db,{})["items"][0]
