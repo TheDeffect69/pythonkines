@@ -11,8 +11,8 @@
       ansible.builtin.assert:
         that:
           - ansible_distribution == "Ubuntu"
-          - ansible_distribution_version == "24.04"
-        fail_msg: "The remote agent requires Ubuntu 24.04 LTS"
+          - ansible_distribution_version is version('22.04', '>=')
+        fail_msg: "The remote agent requires Ubuntu 22.04 or newer"
 
     - name: Install Docker and Compose
       ansible.builtin.apt:
